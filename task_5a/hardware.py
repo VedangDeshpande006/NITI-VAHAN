@@ -1,3 +1,9 @@
+# hardware.py - the only file that touches the GPIO pins (motors and steering servo).
+# Needs the pigpio daemon:  sudo pigpiod
+# TO REWRITE IT YOURSELF: write set_steering and test it with the wheels off the ground, then
+# _drive_motor, then set_speed, and finally stop_all.
+# CAREFUL: running this file directly drives the motors for 2 seconds.
+
 import time
 import pigpio
 import config
@@ -20,6 +26,9 @@ for pin in MOTOR_PINS:
 
 
 # --- 2. Servo Control  ---
+# A servo is controlled by pulse length: 1560 us = wheels straight, 1105 and 2015 us = full lock.
+# We map -1..+1 onto that range. The two halves are scaled separately, because the straight
+# position does not have to be exactly in the middle.
 def set_steering(value):
     value = max(-1.0, min(1.0, value))
 
@@ -35,6 +44,8 @@ def set_steering(value):
 
 
 # Motors Control ---
+# DRV8835 in IN/IN mode: PWM on pin 1 = forward, PWM on pin 2 = reverse, both 0 = stop.
+# pigpio duty goes 0..255, so speed 0.70 becomes 178.
 def _drive_motor(pin1, pin2, speed):
     duty = int(abs(speed) * 255)
 
@@ -65,6 +76,8 @@ def set_speed(speed):
 
 
 # --- 4. Safe Stop ---
+# ALWAYS call this at the end (main.py does it in 'finally'). pigpio runs as a separate program,
+# so the motors would keep turning even after our Python script has ended.
 def stop_all():
     for pin in MOTOR_PINS:
         pi.set_PWM_dutycycle(pin, 0)

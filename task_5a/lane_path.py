@@ -1,0 +1,374 @@
+# ======================= HOW THE CAR SEES THE LANE =======================
+# TO REWRITE IT YOURSELF: follow STEP 1 to STEP 7 in the comments below. After each step draw the
+# result on a saved photo (cv2.circle / cv2.line) and look at it before you go on.
+
+"""
+lane_path.py - Follow the lane lines as curves on the ground (in cm).
+
+The white dashes and this lane's yellow line are each projected onto the road and followed as
+a curve; the lane centre is that curve shifted half a lane sideways. Unlike a fixed pixel
+offset this stays correct in bends. Both lines are needed: in some bends one of them is
+outside the camera's view. LaneTracker combines them and rejects sudden jumps.
+
+Ground frame: x = cm to the right of the vehicle centre, y = cm ahead of the rear axle.
+"""
+import math
+import cv2
+import numpy as np
+
+# Camera geometry, measured on the track on 1 Jan 2027. Re-measure if the camera is moved:
+# HORIZON_Y is where the two edges of a straight lane would meet in the image.
+FOCAL_PX = 475.0
+HORIZON_Y = 133.0
+CAMERA_HEIGHT_CM = 14.4        # effective height that makes the lane measure 20 cm
+LENS_TO_REAR_AXLE_CM = 10.0
+CENTER_X = 320.0
+PITCH = math.atan((240.0 - HORIZON_Y) / FOCAL_PX)
+
+HALF_LANE_CM = 10.0
+TOP_Y, BOTTOM_Y = 235, 472     # image rows searched for dashes
+LINK_MIN_CM, LINK_MAX_CM = 2.0, 12.0
+MAX_BEND_PER_LINK = math.radians(40)
+MIN_DASHES = 3
+# Road this much darker than the dashes has no reliable colour (auto white balance tints it)
+DARK_FRACTION = 0.20
+
+
+# STEP 1 - PIXELS TO CENTIMETRES
+# In a photo, far things look small, so 100 px near the car is much less road than 100 px far away.
+# Because the road is flat and we know the camera height and tilt, each pixel has one place on
+# the road:   depth = height * focal / (cos(tilt) * (v - horizon))      x = (u - 320) * depth / focal
+# The closer a row is to the horizon, the further away it is.
+def to_ground(u, v):
+    depth = CAMERA_HEIGHT_CM * FOCAL_PX / (math.cos(PITCH) * (np.asarray(v, float) - HORIZON_Y))
+    x = (np.asarray(u, float) - CENTER_X) * depth / FOCAL_PX
+    y = (depth - CAMERA_HEIGHT_CM * math.sin(PITCH)) / math.cos(PITCH) + LENS_TO_REAR_AXLE_CM
+    return x, y
+
+
+# STEP 2 - COLOURS
+# OpenCV stores pixels as B, G, R. White = all three high. Yellow = R and G high, B low.
+# Green = G clearly above R. We compare channels with each other instead of using fixed numbers,
+# so it works in the dark corner and in the glare near K19.
+def yellow_mask(bgr, dark=0.0):
+    """Yellow = red and green both clearly above blue; pixels darker than `dark` never count."""
+    b, g, red = cv2.split(bgr)
+    low = cv2.min(g, red)
+    needed = cv2.addWeighted(low, 0.25, low, 0.0, 6.0)
+    mask = cv2.compare(cv2.subtract(low, b), needed, cv2.CMP_GT)
+    mask[low < dark] = 0
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def green_mask(bgr, dark=0.0):
+    """Green = green clearly above red; pixels darker than `dark` never count."""
+    _, g, red = cv2.split(bgr)
+    mask = cv2.compare(g, cv2.addWeighted(red, 1.35, red, 0.0, 6.0), cv2.CMP_GT)
+    mask[g < dark] = 0
+    return mask
+
+
+# STEP 3 - FIND THE DASHES
+#  a) take the weakest channel of each pixel (only white is bright in all three)
+#  b) keep pixels clearly brighter than the average around them
+#  c) connectedComponents groups touching pixels into blobs
+#  d) throw away blobs of the wrong real size, next to green/yellow, or cut by the image edge
+def find_dashes(frame, dark=0.0, min_contrast=14.0):
+    """
+    Return [(u, v, x_cm, y_cm)] for every blob that looks like a centre-line dash.
+
+    White is bright in all three colour channels; yellow and green are not. Comparing the
+    weakest channel with its surroundings works in dark corners, in glare and with a colour cast.
+    """
+    roi = frame[TOP_Y:BOTTOM_Y]
+    weakest = cv2.min(cv2.min(roi[:, :, 0], roi[:, :, 1]), roi[:, :, 2])
+    needed = cv2.addWeighted(cv2.blur(weakest, (91, 61)), 1.4, weakest, 0.0, float(min_contrast))
+    mask = cv2.compare(weakest, needed, cv2.CMP_GT)
+    count, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    coloured = cv2.bitwise_or(yellow_mask(roi, dark), green_mask(roi, dark))
+    height, width = mask.shape
+
+    dashes = []
+    for i in range(1, count):
+        bx, by, bw, bh, area = stats[i]
+        if area < 12 or by + bh >= height and bh < 6:
+            continue
+        u, v = cent[i][0], cent[i][1] + TOP_Y
+        x, y = to_ground(u, v)
+        # Painted dash is about 1.3 x 2.2 cm: compare the blob's real ground area with that
+        scale = (v - HORIZON_Y) * math.cos(PITCH) / CAMERA_HEIGHT_CM         # px per cm sideways
+        area_cm2 = area / (scale * scale * max(0.15, CAMERA_HEIGHT_CM / (y - LENS_TO_REAR_AXLE_CM + 1e-6)))
+        if not 0.5 <= area_cm2 <= 9.0:
+            continue
+        # Dashes lie on black road; parking outlines and signs touch green or yellow
+        pad = max(3, int(scale * 0.8))
+        patch = coloured[max(0, by - pad):by + bh + pad, max(0, bx - pad):bx + bw + pad]
+        if cv2.countNonZero(patch) > 0.12 * patch.size:
+            continue
+        if bx <= 0 or bx + bw >= width:
+            continue                                # cut off by the image edge: centre is wrong
+        # The road around a dash is much darker than the dash (arena ruler ticks are not)
+        around = weakest[max(0, by - pad):by + bh + pad, max(0, bx - pad):bx + bw + pad]
+        quarter = around.size // 4
+        if np.partition(around, quarter, axis=None)[quarter] > 0.55 * weakest[by:by + bh, bx:bx + bw].max():
+            continue
+        dashes.append((float(u), float(v), float(x), float(y)))
+    return dashes
+
+
+# STEP 4 - JOIN THE DOTS
+# Start at a near dash and keep stepping to the closest next one that does not need a sharp turn.
+# Try several starting dashes and keep the longest chain, preferring the line we followed in the
+# last frame. That is how the dotted parking outlines are ignored.
+def link_dashes(dashes, previous=None):
+    """Chain dashes near-to-far along the smoothest line; return the most plausible chain."""
+    if len(dashes) < MIN_DASHES:
+        return []
+    pts = np.array([(d[2], d[3]) for d in dashes])
+    order = np.argsort(np.hypot(pts[:, 0], pts[:, 1]))
+    best, best_score = [], 0.0
+    for start in order[:4]:
+        chain, heading = [int(start)], None
+        while True:
+            cur = pts[chain[-1]]
+            step = pts - cur
+            dist = np.hypot(step[:, 0], step[:, 1])
+            ang = np.arctan2(step[:, 0], step[:, 1])        # 0 = straight ahead, + = right
+            ref = 0.0 if heading is None else heading
+            turn = np.abs((ang - ref + math.pi) % (2 * math.pi) - math.pi)
+            limit = math.radians(85) if heading is None else MAX_BEND_PER_LINK
+            ok = (dist > LINK_MIN_CM) & (dist < LINK_MAX_CM) & (turn < limit)
+            ok[chain] = False
+            if not ok.any():
+                break
+            cost = np.where(ok, dist * (1.0 + turn), np.inf)
+            nxt = int(np.argmin(cost))
+            heading = float(ang[nxt])
+            chain.append(nxt)
+        score = float(len(chain))
+        if previous is not None and len(chain) >= 2:
+            p = pts[chain]
+            gap = np.min(np.hypot(p[:, None, 0] - previous[None, :, 0], p[:, None, 1] - previous[None, :, 1]), axis=1)
+            score -= 0.5 * min(float(np.median(gap)), 12.0)
+        if len(chain) >= MIN_DASHES and score > best_score:
+            best, best_score = chain, score
+    return [dashes[i] for i in best]
+
+
+# STEP 6 - WHERE TO AIM (pure pursuit)
+# Pick the point of the lane centre that is 35 cm from the rear axle and return how far it is to
+# the side. Shorter lookahead = reacts harder but swings. Longer = smoother but cuts bends.
+def target_offset(centre, lookahead_cm):
+    """
+    Sideways offset (cm) of the lane centre at the lookahead distance from the rear axle.
+    Extends the curve along its end directions when the lookahead is outside it.
+    """
+    first, last = centre[1] - centre[0], centre[-1] - centre[-2]
+    pts = np.vstack((centre[0] - first * 20.0 / max(np.hypot(*first), 1e-6), centre,
+                     centre[-1] + last * 40.0 / max(np.hypot(*last), 1e-6)))
+    steps = np.arange(0, len(pts) - 1, 1 / 12.0)
+    fine = np.column_stack([np.interp(steps, np.arange(len(pts)), pts[:, k]) for k in (0, 1)])
+    err = np.abs(np.hypot(fine[:, 0], fine[:, 1]) - lookahead_cm)
+    err[fine[:, 1] < 0] = np.inf
+    return float(fine[int(np.argmin(err)), 0])
+
+
+def bend_ahead(centre, heading, horizon_cm):
+    """
+    How much the road turns (radians) between here and horizon_cm ahead; used to slow down.
+    Compares the direction of the near half of the curve with that of the far half, so one
+    badly placed far dash cannot fake a bend.
+    """
+    dist = np.hypot(centre[:, 0], centre[:, 1])
+    near = centre[dist <= horizon_cm]
+    if len(near) < 4:
+        return float(abs(heading[0]))
+    half = len(near) // 2
+    first, second = near[half] - near[0], near[-1] - near[half]
+    start, end = math.atan2(first[0], first[1]), math.atan2(second[0], second[1])
+    turn = (end - start + math.pi) % (2 * math.pi) - math.pi
+    return float(max(abs(start), 1.5 * abs(turn)))
+
+
+_rows, _cols = np.mgrid[TOP_Y:BOTTOM_Y, 0:640]
+_GROUND_X, _GROUND_Y = (a.astype(np.float32) for a in to_ground(_cols[::2, ::2], _rows[::2, ::2]))
+
+
+# BACKUP - follow the yellow kerb like a finger on a line: step 3 cm ahead, re-centre on the yellow
+# pixels found there, repeat.
+def _walk(points, start, direction, step=3.0, radius=2.6, max_steps=18):
+    """Follow a painted line by repeatedly stepping ahead and re-centring on its pixels."""
+    path, pos, d = [], start, direction
+    for _ in range(max_steps):
+        ahead = pos + d * step
+        near = points[np.hypot(points[:, 0] - ahead[0], points[:, 1] - ahead[1]) < radius]
+        if len(near) < 3:
+            break
+        new = near.mean(axis=0)
+        move = new - pos
+        length = float(np.hypot(*move))
+        if length < 1.0 or float(np.dot(move, d)) < 0.5 * length:
+            break
+        pos, d = new, move / length
+        path.append(pos)
+    return path
+
+
+def yellow_curves(frame, lane_mode, dark=0.0):
+    """
+    Curves for yellow lines that can border this lane, ordered in the driving direction.
+    The verge is green on the left of the outer line and on the right of the inner line.
+    """
+    roi = np.ascontiguousarray(frame[TOP_Y:BOTTOM_Y:2, ::2])      # half resolution is plenty and 4x faster
+    yellow, green = yellow_mask(roi, dark), green_mask(roi, dark)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(yellow, connectivity=8)
+    green_side = -1.0 if lane_mode == "outer" else 1.0        # left / right of travel
+    curves = []
+    for i in np.argsort(-stats[1:, cv2.CC_STAT_AREA])[:3] + 1 if count > 1 else []:
+        x0, y0, bw, bh, area = stats[i]
+        if area < 60:
+            continue
+        sel = labels[y0:y0 + bh, x0:x0 + bw] == i
+        pts = np.column_stack((_GROUND_X[y0:y0 + bh, x0:x0 + bw][sel], _GROUND_Y[y0:y0 + bh, x0:x0 + bw][sel]))
+        pts = pts[pts[:, 1] < 75.0]
+        pts = pts[::max(1, len(pts) // 400)]
+        if len(pts) < 30:
+            continue
+        seed = pts[int(np.argmin(np.hypot(pts[:, 0], pts[:, 1])))]
+        local = pts[np.hypot(*(pts - seed).T) < 4.0]
+        centre = local.mean(axis=0)
+        _, _, axes = np.linalg.svd(local - centre, full_matrices=False)
+        d = axes[0] / np.hypot(*axes[0])
+        if d[1] < 0:
+            d = -d
+        line = np.array(_walk(pts, centre, -d)[::-1] + [centre] + _walk(pts, centre, d))
+        if len(line) < 3:
+            continue
+        # Which side is green? Sample 2.5 cm to the left and right of the line
+        t = np.gradient(line, axis=0)
+        t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-6)[:, None]
+        n = np.column_stack((t[:, 1], -t[:, 0]))
+        right, left = (_sample(green, line + k * n) for k in (2.5, -2.5))
+        if abs(right - left) >= 0.3:
+            if (right - left) * green_side < 0:
+                line = line[::-1]                # drawn against the driving direction
+        curves.append(line)
+    return curves
+
+
+def _sample(mask, ground_points):
+    """Fraction of ground points whose image pixel is set in the mask."""
+    depth = ((ground_points[:, 1] - LENS_TO_REAR_AXLE_CM) * math.cos(PITCH) + CAMERA_HEIGHT_CM * math.sin(PITCH))
+    depth = np.maximum(depth, 1.0)
+    u = (ground_points[:, 0] * FOCAL_PX / depth + CENTER_X) / 2.0       # half-resolution mask
+    v = (HORIZON_Y + CAMERA_HEIGHT_CM * FOCAL_PX / (math.cos(PITCH) * depth) - TOP_Y) / 2.0
+    ok = (u >= 0) & (u < mask.shape[1]) & (v >= 0) & (v < mask.shape[0])
+    if ok.sum() < 2:
+        return 0.0
+    return float(np.mean(mask[v[ok].astype(int), u[ok].astype(int)] > 0))
+
+
+# STEP 5 - FROM THE DASHES TO THE LANE CENTRE
+# The lane centre is 10 cm beside the dashes: to the right for INNER, to the left for OUTER.
+# We move each point along the normal (at 90 degrees to the line). Moving it straight sideways
+# would be wrong in bends; that bug made the old version steer off the road.
+# Tangent (tx, ty)  ->  right-hand normal (ty, -tx).
+def shift(line, distance_cm):
+    """Shift a curve sideways (+ = right of travel); returns the curve and its headings."""
+    p = line
+    if len(p) >= 5:                                  # light smoothing of measurement noise
+        p = p.copy()
+        p[1:-1] = 0.25 * line[:-2] + 0.5 * line[1:-1] + 0.25 * line[2:]
+    t = np.gradient(p, axis=0)
+    t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-6)[:, None]
+    normal = np.column_stack((t[:, 1], -t[:, 0]))
+    return p + distance_cm * normal, np.unwrap(np.arctan2(t[:, 0], t[:, 1]))
+
+
+# STEP 7 - PUT IT TOGETHER
+# For every frame: dashes -> chain -> lane centre -> target. If there are too few dashes, use the
+# yellow kerb. If the answer suddenly jumps, do not believe it (return None = HOLD).
+class LaneTracker:
+    """
+    Lane-centre offset from the white dashes, or from a yellow line when too few dashes show.
+
+    The two are never averaged: in bends the yellow estimate lags and can pick the far kerb,
+    which would drag the result away from the correct dashes.
+    """
+
+    MAX_JUMP_CM = 7.0        # the centre cannot move further than this between frames
+    REACQUIRE_FRAMES = 8     # after this many rejected frames, accept a new position
+    SURE_DASHES = 5          # this many linked dashes are trusted even after a jump
+    MAX_YELLOW_HEADING = math.radians(80)   # steeper means it is the far kerb, seen sideways
+
+    def __init__(self, lane_mode):
+        self.lane_mode = lane_mode
+        self.offset = None
+        self.rejected = 0
+        self.chain = []
+        self.dash_level = 0.0    # brightness of the dashes in the last frames
+        self.last_white = None   # dash curve of the last frame, in cm
+
+    def update(self, frame, lookahead_cm, preview_cm):
+        """Return (offset_cm, bend_rad, source) or None when no trustworthy line is visible."""
+        side = -1.0 if self.lane_mode == "outer" else 1.0
+        self.dark = DARK_FRACTION * self.dash_level
+        previous = self.last_white if self.rejected < 3 else None
+        self.chain = link_dashes(find_dashes(frame, self.dark), previous)
+        options = []
+        if self.chain:
+            white = np.array([(d[2], d[3]) for d in self.chain])
+            if self._verge_between(frame, white[0], self.dark):
+                self.chain = []          # ruler ticks or parking outline beyond the kerb
+        if self.chain:
+            options = self._candidates("W", [white], side, math.radians(100), lookahead_cm, preview_cm)
+            if options and (len(self.chain) >= self.SURE_DASHES or self._is_near(options[0][1])):
+                level = float(np.median([frame[int(d[1]), int(d[0])].max() for d in self.chain[:6]]))
+                self.dash_level = level if self.dash_level == 0 else 0.5 * (level + self.dash_level)
+                self.last_white = white
+                return self._accept(options[0])
+        options += self._candidates("Y", yellow_curves(frame, self.lane_mode, self.dark), -side,
+                                    self.MAX_YELLOW_HEADING, lookahead_cm, preview_cm)
+        if not options:
+            self.rejected += 1
+            return None
+
+        if self.offset is None or self.rejected >= self.REACQUIRE_FRAMES:
+            # No history: trust the dashes first, otherwise the line nearest to straight ahead
+            return self._accept(min(options, key=lambda o: (o[0] != "W", abs(o[1]))))
+        best = min(options, key=lambda o: abs(o[1] - self.offset))
+        if not self._is_near(best[1]):
+            self.rejected += 1
+            return None
+        return self._accept(best)
+
+    @staticmethod
+    def _verge_between(frame, first, dark):
+        """True if kerb or grass lies between the vehicle and the first dash."""
+        start = np.array([0.0, 27.0])                # nearest road the camera sees
+        t = np.linspace(0.0, 0.9, 24)[:, None]
+        roi = np.ascontiguousarray(frame[TOP_Y:BOTTOM_Y:2, ::2])
+        blocked = cv2.bitwise_or(yellow_mask(roi, dark), green_mask(roi, dark))
+        return _sample(blocked, start + t * (first - start)) > 0.15
+
+    def _candidates(self, name, lines, side, max_heading, lookahead_cm, preview_cm):
+        out = []
+        for line in lines:
+            centre, heading = shift(line, side * HALF_LANE_CM)
+            dist = np.hypot(centre[:, 0], centre[:, 1])
+            at = int(np.argmin(np.abs(dist - lookahead_cm)))
+            if abs(dist[at] - lookahead_cm) <= 12.0 and abs(heading[at]) <= max_heading:
+                out.append((name, target_offset(centre, lookahead_cm), bend_ahead(centre, heading, preview_cm)))
+        return out
+
+    def _is_near(self, offset):
+        if self.offset is None:
+            return True
+        return abs(offset - self.offset) <= self.MAX_JUMP_CM + 1.5 * min(self.rejected, self.REACQUIRE_FRAMES)
+
+    def _accept(self, option):
+        name, offset, bend = option
+        if self.offset is not None and self.rejected < self.REACQUIRE_FRAMES:
+            offset = 0.7 * offset + 0.3 * self.offset
+        self.offset, self.rejected = offset, 0
+        return offset, bend, name

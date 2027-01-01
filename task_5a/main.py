@@ -1,3 +1,12 @@
+# main.py - start the car from here.
+#   python3 main.py outer                 outer lane
+#   python3 main.py inner                 inner lane
+#   python3 main.py inner --speed=0.3     slow test run
+#   python3 main.py inner --calibrate     motors off, only show what the car sees
+#   python3 main.py inner --no-video      no picture on the screen (fastest)
+# Stop with Ctrl+C.
+# TO REWRITE IT YOURSELF: write only main() first. RunLogger and the video functions are extras.
+
 import base64
 from datetime import datetime
 import os
@@ -14,6 +23,10 @@ import controller
 import hardware
 
 
+# WHICH LANE?
+#   outer: white dashes on the RIGHT of the car, yellow kerb on the left
+#   inner: white dashes on the LEFT of the car, yellow kerb on the right
+# The mode must match where the car is standing, otherwise it steers off the road.
 def select_lane_mode(args):
     """
     Pick 'outer' (Lap 1 at K19: yellow on LEFT, white dashed on RIGHT)
@@ -370,11 +383,17 @@ class TerminalVideoPlayer:
             cv2.destroyAllWindows()
 
 
+# THE MAIN LOOP, repeated about 30 times per second:
+#   camera -> vision (how far off?) -> controller (steering, speed) -> hardware (servo, motors)
+# 'try ... finally' makes sure the motors stop on Ctrl+C or any error.
 def main():
     args = sys.argv[1:]
     show_video = "--no-video" not in args
     calibrate_only = "--calibrate" in args
-    clean_args = [a for a in args if a not in ("--no-video", "--debug", "--calibrate")]
+    clean_args = [a for a in args if a not in ("--no-video", "--debug", "--calibrate") and not a.startswith("--speed=")]
+    for a in args:
+        if a.startswith("--speed="):        # e.g. --speed=0.3 for a slow test run
+            config.BASE_SPEED = max(0.0, min(1.0, float(a.split("=")[1])))
 
     cap = None
     player = None
@@ -395,13 +414,13 @@ def main():
         hardware.set_steering(0.0)
         hardware.set_speed(0.0)
 
-        # 4. Open camera (auto-applies V4L2 anti-glare exposure!) and warm up 20 frames
+        # 4. Open camera (auto-applies V4L2 anti-glare exposure!) and warm up
         cap = camera.open_camera()
         v4l2_status = getattr(camera, "LAST_V4L2_STATUS", "default")
         logger.write_header(v4l2_status)
         print(f"Camera ready ({v4l2_status}). Logging to {logger.latest_path}")
 
-        for _ in range(20):
+        for _ in range(45):  # ~1.5 s: auto white balance needs this long to settle
             frame = camera.read_frame(cap)
             if frame is not None:
                 vision.get_lane_error(frame, lane_mode=lane_mode)
@@ -424,7 +443,7 @@ def main():
             missed_frames = 0
 
             cte, dbg = vision.get_lane_error(frame, lane_mode=lane_mode)
-            steering, speed = controller.get_control(cte)
+            steering, speed = controller.get_control(cte, dbg["bend"], dbg["src_near"] == "HOLD")
 
             if calibrate_only:
                 speed = 0.0

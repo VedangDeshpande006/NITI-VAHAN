@@ -46,7 +46,7 @@ def analyse(frames, lane_mode):
         "road_px": int(np.count_nonzero(road)),
         "glare_pct": 100.0 * float(np.mean(value >= 250)),
         "dashes": len(vision._white_candidates(white, road, green, yellow, y0, y1)),
-        "both": sources.count("YW") + sources.count("2Y_GAP"),
+        "both": sources.count("WY"),
         "hold": sources.count("HOLD"),
         "total": len(sources),
         "masks": (white, yellow),

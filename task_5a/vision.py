@@ -1,7 +1,11 @@
+# vision.py - connects the lane tracker (lane_path.py) with main.py, the display and the log.
+# TO REWRITE IT YOURSELF: a first version needs only get_lane_error(), about 20 lines.
+
 import math
 import cv2
 import numpy as np
 import config
+import lane_path
 
 # --- Exact Physical Arena & Bot Dimensions (from measured track & vernier caliper photos) ---
 # Track structure across the 2-lane road (left-to-right when driving clockwise):
@@ -20,21 +24,30 @@ CAMERA_FOCAL_PX = 475.0       # Calibrated horizontal focal length for 640x480 w
 # Calibrated directly on live Pi camera on track (midpoint = 318.4 px)
 BOT_CENTER_SHIFT_MM = -1.2
 
-# ROI & dual lookahead scanlines matched to live camera tilt (horizon is at y = 0.50*H):
-# Near row (0.85*H = y 408) is ~29 cm from lens (~16 cm ahead of front wheels) -> 20cm lane = 264 px
-# Far  row (0.73*H = y 350) is ~40 cm from lens (~27 cm ahead of front wheels) -> 20cm lane = 193 px
+# ROI & dual lookahead scanlines. Lane widths below were measured from ~1100 track frames on
+# 1 Jan 2027, after the camera was tilted further down (31 Dec it was 262 / 193 px).
+# If the camera tilt changes again, re-measure these: a wrong width makes the solver reject
+# the white line and steer off-centre.
 ROI_Y0_RATIO = 0.64
 ROI_Y1_RATIO = 0.94
 NEAR_Y_RATIO = 0.85
+WHITE_CONTRAST_WINDOW = 91
+WHITE_MIN_CONTRAST = 45
+PX_PER_CM = 18.4          # near-row scale, keeps cte in the same pixel units as KP/KD
+BEND_PREVIEW_CM = 55.0
+DISPLAY_EVERY = 10
+YELLOW_HALF_WIDTH_PX = 18.0   # half the painted line at the near row
 FAR_Y_RATIO = 0.73
 
-OUTER_NEAR_DEFAULT_W = 264.0
-OUTER_FAR_DEFAULT_W = 193.0
-INNER_NEAR_DEFAULT_W = 238.0
-INNER_FAR_DEFAULT_W = 174.0
+OUTER_NEAR_DEFAULT_W = 368.0
+OUTER_FAR_DEFAULT_W = 291.0
+INNER_NEAR_DEFAULT_W = 368.0
+INNER_FAR_DEFAULT_W = 291.0
 
 # Persistent tracking state
-_prev_white_model = None
+_tracker = None
+_last_debug = None
+_frame_no = 0
 _prev_white_near_x = None
 _prev_outer_y_near = None
 _prev_outer_y_far = None
@@ -64,12 +77,14 @@ def get_bot_center_x(frame_width, lane_width_px, lane_mode="outer"):
 
 def reset_vision(lane_mode="outer"):
     """Reset lane model and width memory before starting a lap."""
-    global _prev_white_model, _prev_white_near_x
+    global _tracker, _last_debug, _frame_no, _prev_white_near_x
     global _prev_outer_y_near, _prev_outer_y_far, _prev_inner_y_near, _prev_inner_y_far
     global _prev_center_near, _prev_center_far, _near_width_px, _far_width_px
 
     near_def, far_def = get_default_widths_px(lane_mode)
-    _prev_white_model = None
+    _tracker = None
+    _last_debug = None
+    _frame_no = 0
     _prev_white_near_x = None
     _prev_outer_y_near = None
     _prev_outer_y_far = None
@@ -116,7 +131,12 @@ def _build_masks(frame):
     roi_bgr = frame[y0:y1, :]
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
 
+    # White paint must be bright AND much brighter than its surroundings: glare on the vinyl is as
+    # bright as the dashes but fades gradually, so the local-contrast test rejects it.
     w_roi = cv2.inRange(hsv, np.array(config.WHITE_LOWER), np.array(config.WHITE_UPPER))
+    value = hsv[:, :, 2]
+    local_mean = cv2.blur(value, (WHITE_CONTRAST_WINDOW, WHITE_CONTRAST_WINDOW))
+    w_roi[cv2.subtract(value, local_mean) < WHITE_MIN_CONTRAST] = 0
     y_roi = cv2.inRange(hsv, np.array(config.YELLOW_LOWER), np.array(config.YELLOW_UPPER))
 
     road_v_max = max(175, int(config.WHITE_LOWER[2]) - 2)
@@ -147,7 +167,7 @@ def _build_masks(frame):
 
 
 def _classify_two_yellow_lines(y_labels, y_stats, n_labels, road_full, green_full,
-                               target_y, y0, y1, white_x, prev_out_y, prev_in_y):
+                               target_y, y0, y1, white_x, prev_out_y, prev_in_y, lane_w):
     """
     Differentiate the TWO yellow lines on the clockwise track using road/green polarity:
     - OUTER YELLOW LINE (left edge of road): Green verge on its LEFT, Black road on its RIGHT.
@@ -216,16 +236,21 @@ def _classify_two_yellow_lines(y_labels, y_stats, n_labels, road_full, green_ful
                 or (r_end > width - 20 and prev_out_y is not None and prev_out_y > width * 0.60)
             )
             if is_outer:
-                outer_cands.append(xc)
+                # Measure from the road-side edge, so joined markings cannot drag the centre away
+                outer_cands.append(max(xc, r_end - YELLOW_HALF_WIDTH_PX))
 
         # Check Inner Yellow signature (road on LEFT, green/parking/edge on RIGHT, and right of white dashed line)
         if white_x is None or xc > white_x + 24.0:
             is_inner = (
                 (l_road >= 0.20 and (l_road > r_road + 0.12 or r_green >= 0.10 or r_end > width - 22))
+                # Beside the grey parking bay both sides look like road: accept the line if it sits
+                # one lane width from the dashes, or where it was in the previous frame
+                or (l_road >= 0.20 and white_x is not None and abs(xc - white_x - lane_w) < 0.18 * lane_w)
+                or (l_road >= 0.20 and white_x is None and prev_in_y is not None and abs(xc - prev_in_y) < 45.0)
                 or (r_start < 20 and prev_in_y is not None and prev_in_y < width * 0.40)
             )
             if is_inner:
-                inner_cands.append(xc)
+                inner_cands.append(min(xc, r_start + YELLOW_HALF_WIDTH_PX))
 
     # Pick the best Outer Yellow (nearest to white_x on the left, or leftmost/continuous)
     outer_y = None
@@ -301,105 +326,6 @@ def _white_candidates(white_full, road_full, green_full, yellow_full, y0, y1):
     return candidates
 
 
-def _fit_white_model(points, height, width):
-    if len(points) < 2:
-        return None
-    ys = np.asarray([p[1] for p in points], dtype=np.float64)
-    xs = np.asarray([p[0] for p in points], dtype=np.float64)
-
-    scale = max(height * 0.35, 1.0)
-    t = (ys - height * 0.71) / scale
-    x_norm = xs / float(width)
-    degree = 2 if len(points) >= 3 else 1
-
-    try:
-        coeff = np.polyfit(t, x_norm, degree)
-    except (TypeError, ValueError, np.linalg.LinAlgError):
-        return None
-    return coeff if np.all(np.isfinite(coeff)) else None
-
-
-def _white_model_x(coeff, y, height, width):
-    if coeff is None:
-        return None
-    t = (float(y) - height * 0.71) / max(height * 0.35, 1.0)
-    x = float(np.polyval(coeff, t) * width)
-    return x if np.isfinite(x) else None
-
-
-def _select_white_model(candidates, prev_model, prev_x, height, width):
-    """Fit smooth curve x(y) through the middle white dashed line."""
-    count = len(candidates)
-    if count < 2:
-        return None, []
-
-    hypotheses = []
-    for i in range(count):
-        for j in range(i + 1, count):
-            hypotheses.append((i, j))
-
-    if count <= 10:
-        for i in range(count):
-            for j in range(i + 1, count):
-                for k in range(j + 1, count):
-                    hypotheses.append((i, j, k))
-    else:
-        ordered = sorted(range(count), key=lambda i: candidates[i][1])
-        for k in range(max(0, len(ordered) - 2)):
-            hypotheses.append((ordered[k], ordered[k + 1], ordered[k + 2]))
-
-    best = None
-    near_y = height * NEAR_Y_RATIO
-
-    for base_idx in hypotheses:
-        base = [candidates[i] for i in base_idx]
-        if len(base) == 2:
-            dy = base[1][1] - base[0][1]
-            dx = base[1][0] - base[0][0]
-            if abs(dy) < 6.0 or abs(dx / (abs(dy) + 1.0)) > 5.5:
-                continue
-
-        coeff = _fit_white_model(base, height, width)
-        if coeff is None:
-            continue
-
-        predicted = np.asarray([_white_model_x(coeff, p[1], height, width) for p in candidates], dtype=np.float64)
-        actual_x = np.asarray([p[0] for p in candidates], dtype=np.float64)
-        inlier_idx = np.where(np.abs(predicted - actual_x) <= 16.0)[0]
-        if len(inlier_idx) < 2:
-            continue
-
-        span_y = max(candidates[i][1] for i in inlier_idx) - min(candidates[i][1] for i in inlier_idx)
-        span_x = max(candidates[i][0] for i in inlier_idx) - min(candidates[i][0] for i in inlier_idx)
-        if span_y < 18.0 and (span_y < 8.0 or span_x < 35.0):
-            continue
-
-        inlier_pts = [candidates[i] for i in inlier_idx]
-        refined = _fit_white_model(inlier_pts, height, width)
-        if refined is None:
-            refined = coeff
-
-        target_x = _white_model_x(refined, near_y, height, width)
-        if target_x is None or target_x < -160.0 or target_x > width + 160.0:
-            continue
-
-        score = 12.0 * len(inlier_idx) + 0.07 * (span_y + 0.4 * span_x)
-        score += 0.7 * sum(np.log1p(max(candidates[i][2], 1.0)) for i in inlier_idx)
-
-        if prev_x is not None:
-            score -= 0.02 * min(abs(target_x - prev_x), 240.0)
-        if prev_model is not None:
-            cont = np.median([abs(_white_model_x(prev_model, p[1], height, width) - p[0]) for p in inlier_pts])
-            score -= 0.05 * min(float(cont), 140.0)
-
-        if best is None or score > best[0]:
-            best = (score, refined, inlier_pts)
-
-    if best is None:
-        return None, []
-    return best[1], best[2]
-
-
 def _solve_fixed_lane_center(outer_y, white_x, inner_y, lane_mode, lane_w, min_w, max_w, prev_cx, is_straight):
     """
     Compute a rock-solid fixed lane centre point from the 3 road landmarks:
@@ -462,12 +388,58 @@ def _solve_fixed_lane_center(outer_y, white_x, inner_y, lane_mode, lane_w, min_w
         return prev_cx, lane_w, False, None, None, "HOLD"
 
 
+def _chain_x(chain, row):
+    """Image x of the dash curve at an image row, or None if the curve does not reach it."""
+    vs, us = [d[1] for d in chain], [d[0] for d in chain]
+    order = np.argsort(vs)
+    vs, us = np.take(vs, order), np.take(us, order)
+    if not vs[0] - 5 <= row <= vs[-1] + 30:
+        return None
+    return float(np.interp(row, vs, us))
+
+
+# THE FUNCTION THAT MATTERS: main.py calls this once per frame.
+# The steering comes from lane_path.LaneTracker. Everything above and below this function only
+# produces numbers for the screen and the log, so skip it on your first rewrite.
 def get_lane_error(frame, lane_mode="outer"):
+    """
+    Steer from the lane lines followed on the ground (lane_path.LaneTracker).
+    The two-row solver below only supplies the display and log data, every few frames.
+
+    Returns (cte, debug): cte is the lane-centre offset at LOOKAHEAD_CM, in near-row pixels.
+    debug["src_near"] is W / Y / WY for the lines used, or HOLD when none can be trusted.
+    """
+    global _tracker, _last_debug, _frame_no
+
+    if _tracker is None or _tracker.lane_mode != lane_mode:
+        _tracker = lane_path.LaneTracker(lane_mode)
+    result = _tracker.update(frame, config.LOOKAHEAD_CM, BEND_PREVIEW_CM)
+    chain = _tracker.chain
+
+    if _last_debug is None or _frame_no % DISPLAY_EVERY == 0:
+        _last_debug = _solve_rows(frame, lane_mode, chain)[1]
+    _frame_no += 1
+    debug = dict(_last_debug)
+    debug["metrics"] = dict(debug["metrics"])
+    debug["curve_pts"] = [(int(d[0]), int(d[1])) for d in chain]
+    debug["white_inliers"] = len(chain)
+
+    if result is not None:
+        offset, debug["bend"], debug["src_near"] = result
+    else:
+        # Keep turning the way the road was going; main.py stops if this lasts
+        offset, debug["bend"], debug["src_near"] = _tracker.offset or 0.0, 0.0, "HOLD"
+    offset -= BOT_CENTER_SHIFT_MM / 10.0
+    debug["metrics"]["cte_cm"] = offset
+    return offset * PX_PER_CM, debug
+
+
+def _solve_rows(frame, lane_mode, chain):
     """
     Differentiate Outer Yellow (left), Middle White Dashed, and Inner Yellow (right),
     lock onto the exact lane midpoint, and compute live camera & line distances in cm and px.
     """
-    global _prev_white_model, _prev_white_near_x
+    global _prev_white_near_x
     global _prev_outer_y_near, _prev_outer_y_far, _prev_inner_y_near, _prev_inner_y_far
     global _prev_center_near, _prev_center_far, _near_width_px, _far_width_px
 
@@ -482,27 +454,17 @@ def get_lane_error(frame, lane_mode="outer"):
 
     # 2. Detect middle white dashed line candidates on black road
     w_candidates = _white_candidates(white_full, road_full, green_full, yellow_full, y0, y1)
-    white_model, white_inliers = _select_white_model(
-        w_candidates, _prev_white_model, _prev_white_near_x, height, width
-    )
-
     white_near_x = None
     white_far_x = None
     is_straight_white = True
 
-    if white_model is not None:
-        wx_n = _white_model_x(white_model, near_y, height, width)
-        wx_f = _white_model_x(white_model, far_y, height, width)
-        if wx_n is not None and -60.0 <= wx_n <= width + 60.0:
-            white_near_x = wx_n
-        if wx_f is not None and -60.0 <= wx_f <= width + 60.0:
-            white_far_x = wx_f
-        if wx_n is not None and wx_f is not None:
-            is_straight_white = abs(wx_f - wx_n) < 40.0
-        if len(white_inliers) >= 2:
-            _prev_white_model = white_model
-            if white_near_x is not None:
-                _prev_white_near_x = white_near_x
+    if chain:
+        white_near_x = _chain_x(chain, near_y)
+        white_far_x = _chain_x(chain, far_y)
+        if white_near_x is not None:
+            _prev_white_near_x = white_near_x
+        if white_near_x is not None and white_far_x is not None:
+            is_straight_white = abs(white_far_x - white_near_x) < 60.0
     elif w_candidates:
         near_dashes = [
             p for p in w_candidates
@@ -522,11 +484,11 @@ def get_lane_error(frame, lane_mode="outer"):
     # 3. Classify & separate Outer Yellow (left) vs Inner Yellow (right) at Near & Far rows
     out_y_near, in_y_near = _classify_two_yellow_lines(
         y_labels, y_stats, n_y, road_full, green_full,
-        near_y, y0, y1, white_near_x, _prev_outer_y_near, _prev_inner_y_near
+        near_y, y0, y1, white_near_x, _prev_outer_y_near, _prev_inner_y_near, _near_width_px
     )
     out_y_far, in_y_far = _classify_two_yellow_lines(
         y_labels, y_stats, n_y, road_full, green_full,
-        far_y, y0, y1, white_far_x, _prev_outer_y_far, _prev_inner_y_far
+        far_y, y0, y1, white_far_x, _prev_outer_y_far, _prev_inner_y_far, _far_width_px
     )
 
     if out_y_near is not None:
@@ -619,13 +581,6 @@ def get_lane_error(frame, lane_mode="outer"):
     other_y_from_bot_cm = ((other_y_near - bot_near_x) / px_per_cm_near) if other_y_near is not None else None
     cte_near_cm = cte_near / px_per_cm_near
 
-    curve_pts = []
-    if white_model is not None:
-        for sy in range(y0, y1, 12):
-            sx = _white_model_x(white_model, sy, height, width)
-            if sx is not None and 0 <= sx < width:
-                curve_pts.append((int(sx), int(sy)))
-
     debug = {
         "y0": y0,
         "y1": y1,
@@ -669,10 +624,10 @@ def get_lane_error(frame, lane_mode="outer"):
             "other_y_from_bot_cm": other_y_from_bot_cm,
             "cte_cm": cte_near_cm,
         },
-        "curve_pts": curve_pts,
+        "curve_pts": [],
         "src_near": src_near,
         "src_far": src_far,
-        "white_inliers": len(white_inliers) if white_model is not None else len(w_candidates),
+        "white_inliers": len(w_candidates),
         "yellow_mask_px": int(np.count_nonzero(yellow_full)),
         "white_mask_px": int(np.count_nonzero(white_full)),
         "cte_near": cte_near,
