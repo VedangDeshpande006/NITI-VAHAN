@@ -1,0 +1,5 @@
+__pycache__/
+logs/
+run_*.log
+exposure_sweep/
+.vscode/
