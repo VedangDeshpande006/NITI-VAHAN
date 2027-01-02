@@ -28,6 +28,7 @@ CAMERA_YAW = math.radians(2.8)  # the camera looks this far to the LEFT of the d
 PITCH = math.atan((240.0 - HORIZON_Y) / FOCAL_PX)
 
 HALF_LANE_CM = 10.0
+FAR_KERB_CM = 30.0             # outer yellow line to the middle of the inner lane
 TOP_Y, BOTTOM_Y = 235, 472     # image rows searched for dashes
 LINK_MIN_CM, LINK_MAX_CM = 2.0, 12.0
 MAX_BEND_PER_LINK = math.radians(40)
@@ -101,6 +102,24 @@ def green_mask(bgr, dark=0.0):
     mask &= cv2.compare(cv2.addWeighted(g, 0.94, g, 0.0, -1.5), average, cv2.CMP_GT)
     mask[g < dark] = 0
     return mask
+
+
+def masks_from_kerb(bgr, dark=0.0):
+    """
+    Yellow and green masks for strongly coloured light. Towards the bright window the camera makes the
+    floor dark and orange, so that grass and road look yellow. The line itself is then the reference:
+    it is by far the brightest in red, and grass is always much greener than the line.
+    """
+    yellow = yellow_mask(bgr, 0.5 * dark)
+    _, g, red = cv2.split(bgr)
+    values = red[yellow > 0]
+    if len(values) < 30:
+        return yellow, green_mask(bgr, dark)
+    yellow[red < 0.6 * np.percentile(values, 98)] = 0
+    line = yellow > 0
+    ratio = float(np.median(red[line] / np.maximum(g[line], 1.0)))       # red / green of the line
+    grass = (red < 0.7 * ratio * g) & (g > 12) & ~line
+    return yellow, grass.astype(np.uint8) * 255
 
 
 # STEP 3 - FIND THE DASHES
@@ -262,13 +281,13 @@ def _walk(points, start, direction, step=3.0, radius=2.6, max_steps=18):
     return path
 
 
-def yellow_curves(frame, lane_mode, dark=0.0):
+def yellow_curves(frame, lane_mode, dark=0.0, masks=None):
     """
     Curves for yellow lines that can border this lane, ordered in the driving direction.
     The verge is green on the left of the outer line and on the right of the inner line.
     """
     roi = np.ascontiguousarray(frame[TOP_Y:BOTTOM_Y:2, ::2])      # half resolution is plenty and 4x faster
-    yellow, green = yellow_mask(roi, dark), green_mask(roi, dark)
+    yellow, green = masks or (yellow_mask(roi, dark), green_mask(roi, dark))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(yellow, connectivity=8)
     green_side = -1.0 if lane_mode == "outer" else 1.0        # left / right of travel
     curves = []
@@ -434,6 +453,15 @@ class LaneTracker:
                 return self._accept(kerb)
         if white_ok:
             return self._accept(white)
+        if self.lane_mode == "inner":
+            # In the tight right bends of the inner lane the dashes and the inner yellow line are both
+            # outside the picture. The outer yellow line, across the other lane, is still visible.
+            far = self._candidates("F", self._far_kerbs(frame), 1.0, math.radians(100), lookahead_cm,
+                                   preview_cm, FAR_KERB_CM)
+            if far:
+                kerb = min(far, key=lambda o: abs(o[1] - (0.0 if searching else self.offset)))
+                if searching or self._is_near(kerb[1], self.MAX_JUMP_CM):
+                    return self._accept(kerb)
         self.rejected += 1
         return None
 
@@ -459,12 +487,26 @@ class LaneTracker:
         blocked = cv2.bitwise_or(yellow_mask(roi, dark), green_mask(roi, dark))
         return _sample(blocked, start + t * (first - start)) > 0.15
 
-    def _candidates(self, name, lines, side, max_heading, lookahead_cm, preview_cm):
+    def _far_kerbs(self, frame):
+        """Yellow lines with grass clearly on their left: the outer border of the road."""
+        roi = np.ascontiguousarray(frame[TOP_Y:BOTTOM_Y:2, ::2])
+        masks = masks_from_kerb(roi, self.dark)
+        green = masks[1]
+        found = []
+        for line in yellow_curves(frame, "outer", masks=masks):
+            t = np.gradient(line, axis=0)
+            t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-6)[:, None]
+            normal = np.column_stack((t[:, 1], -t[:, 0]))
+            if _sample(green, line - 2.5 * normal) - _sample(green, line + 2.5 * normal) >= 0.3:
+                found.append(line)
+        return found
+
+    def _candidates(self, name, lines, side, max_heading, lookahead_cm, preview_cm, distance_cm=HALF_LANE_CM):
         out = []
         c, s = math.cos(CAMERA_YAW), math.sin(CAMERA_YAW)
         for line in lines:
             line = np.column_stack((c * line[:, 0] - s * line[:, 1], s * line[:, 0] + c * line[:, 1]))
-            centre, heading = shift(line, side * HALF_LANE_CM)
+            centre, heading = shift(line, side * distance_cm)
             dist = np.hypot(centre[:, 0], centre[:, 1])
             at = int(np.argmin(np.abs(dist - lookahead_cm)))
             if abs(dist[at] - lookahead_cm) <= 12.0 and abs(heading[at]) <= max_heading:

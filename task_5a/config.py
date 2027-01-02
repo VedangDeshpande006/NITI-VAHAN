@@ -41,7 +41,7 @@ BASE_SPEED = 0.55           # straights
 TURN_SPEED = 0.43           # tight bends
 LOST_SPEED = 0.20           # no lane lines in this frame
 SPEED_STEP_UP = 0.04        # max speed increase per frame; slowing down is immediate
-AIM_RIGHT_CM = {"outer": 1.0}  # aim this far right of the lane middle (filmed lap: 1 cm too near yellow)
+AIM_RIGHT_CM = {"outer": 1.0, "inner": -0.6}  # aim this far right of the lane middle
 LOOKAHEAD_CM = 40.0         # steering target distance ahead of the rear axle
 TURN_LATER_RIGHT_CM = 6.0   # act on a target to the right this much later; more = right turns start later
 TURN_LATER_LEFT_CM = 10.0   # same for targets to the left (the tight bend N7-N8); too small cuts onto yellow
@@ -65,7 +65,10 @@ STEER_RATE = 8.0            # max steering change per second (full left to full 
 
 # --- Stop After One Lap ---
 FINISH_SPEED = 0.25         # top speed once the start is in view; faster rolls past it (0.50: 22 cm, 0.35: 15 cm)
-LAP_CM = {"outer": 755.0}   # lap length along the lane centre; a lane not listed here keeps driving
+FINISH_ON_FLOOR = ("inner",)  # these lanes measure the distance to the start from the marks on the floor
+FINISH_SLOW_CM = 22.0       # slow down this far before the start
+FINISH_ROLL_CM = 3.0        # stop command this far before it: reaction time and rolling
+LAP_CM = {"outer": 755.0, "inner": 650.0}   # lap length; a lane not listed here keeps driving
 
 # --- Lost-Lane Safety Stop ---
 LOST_LANE_STOP_FRAMES = 15   # consecutive HOLD frames (0.5 s at 30 fps) before motors stop
@@ -79,3 +82,27 @@ WHITE_LOWER = (0, 0, 100)
 WHITE_UPPER = (180, 110, 255)
 YELLOW_LOWER = (15, 55, 100)
 YELLOW_UPPER = (42, 255, 255)
+
+# --- Inner Lane ---
+# The values above are for the outer lane. The inner lane has tighter right bends (30 cm radius), so it
+# gets its own values. The real steering was measured by comparing a filmed lap (rec4I) with its log:
+# it turns sharper than assumed, reacts about 0.25 s late and pulls slightly left when "straight".
+# With the old values the car therefore swung from line to line.
+LANE_SETTINGS = {
+    "inner": {
+        "BASE_SPEED": 0.55,
+        "TURN_SPEED": 0.45,
+        "SERVO_CENTER_US": 1512,
+        "LOOKAHEAD_CM": 32.0,
+        "KP": 0.00297,
+        "KD": 0.0074,
+        "STEER_LEFT_GAIN": 0.90,
+        "TURN_LATER_RIGHT_CM": 2.0,
+        "TURN_LATER_LEFT_CM": 4.0,
+    },
+}
+
+
+def use_lane(lane_mode):
+    """Switch to the values of this lane. The outer lane uses the values at the top."""
+    globals().update(LANE_SETTINGS.get(lane_mode, {}))

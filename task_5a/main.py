@@ -400,9 +400,6 @@ def main():
     show_video = "--no-video" not in args
     calibrate_only = "--calibrate" in args
     clean_args = [a for a in args if a not in ("--no-video", "--debug", "--calibrate") and not a.startswith("--speed=")]
-    for a in args:
-        if a.startswith("--speed="):        # e.g. --speed=0.3 for a slow test run
-            config.BASE_SPEED = max(0.0, min(1.0, float(a.split("=")[1])))
 
     cap = None
     player = None
@@ -413,6 +410,10 @@ def main():
     try:
         # 1. Choose outer (Lap 1, K19) or inner (Lap 2, K17)
         lane_mode = select_lane_mode(clean_args)
+        config.use_lane(lane_mode)
+        for a in args:
+            if a.startswith("--speed="):        # e.g. --speed=0.3 for a slow test run
+                config.BASE_SPEED = max(0.0, min(1.0, float(a.split("=")[1])))
 
         # 2. Initialize automatic per-frame run log file (run_outer.log / run_inner.log)
         logger = RunLogger(lane_mode, calibrate_only=calibrate_only)

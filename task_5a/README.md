@@ -7,8 +7,9 @@
     python3 main.py inner --no-video     # white dashes on the LEFT of the car
 
 Stop with Ctrl+C. For a slow test add `--speed=0.3`; to only look, motors off, use `--calibrate`.
-In the outer lane the car stops by itself after one lap, where it started. The inner lane keeps
-driving until Ctrl+C. Both stop if the lane is lost for 15 frames.
+The car stops by itself after one lap, where it started. In the inner lane it measures the distance to the
+start from the yellow and green marks on the floor, so start where a bend or the parking box is in view (K17). The inner lane has its own speed and steering values in `LANE_SETTINGS` in `config.py`.
+Both stop if the lane is lost for 15 frames.
 
 ## Switching lanes
 
