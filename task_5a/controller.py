@@ -40,18 +40,30 @@ def reset_controller():
     _drive_frames = 0
 
 
+def _target_ago(distance_cm):
+    """The target that was seen distance_cm of travel ago (or the oldest one we have)."""
+    value = _targets[0][1]
+    for seen_at, cte in _targets:
+        if seen_at > _travelled - distance_cm:
+            break
+        value = cte
+    return value
+
+
 def _wait_for_target(cte, dt):
     """
-    Return the target seen TURN_LATER_CM ago. The camera only sees the road from 36 cm on, so
-    reacting at once starts every turn too early and cuts the inside of the bend.
+    Act on targets a little later than they are seen. The camera only sees the road from 36 cm on,
+    so reacting at once starts every turn too early and cuts the inside of the bend. Right and left
+    have their own distance: the left bend at N7-N8 is much tighter than the right bends.
     """
     global _travelled
     if _prev_speed > 0.0:
         _travelled += (_prev_speed + config.SPEED_OFFSET) * config.CM_PER_S * dt
     _targets.append((_travelled, cte))
-    while len(_targets) > 1 and _targets[1][0] <= _travelled - config.TURN_LATER_CM:
+    longest = max(config.TURN_LATER_RIGHT_CM, config.TURN_LATER_LEFT_CM)
+    while len(_targets) > 1 and _targets[1][0] <= _travelled - longest:
         _targets.popleft()
-    return _targets[0][1]
+    return max(_target_ago(config.TURN_LATER_RIGHT_CM), 0.0) + min(_target_ago(config.TURN_LATER_LEFT_CM), 0.0)
 
 
 def get_control(cte, bend=0.0, lost=False):

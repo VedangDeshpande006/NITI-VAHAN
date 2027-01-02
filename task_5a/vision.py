@@ -426,7 +426,12 @@ def get_lane_error(frame, lane_mode="outer"):
     debug["white_inliers"] = len(chain)
     # Brightness of the dashes, only when they were really seen in this frame
     debug["dash_level"] = _tracker.dash_level if result is not None and _tracker.agreeing > 0 else None
-    debug["frame_level"] = None if debug["dash_level"] is not None else camera.scene_level(frame)
+    # Without dashes the yellow line tells how bright the picture is
+    debug["frame_level"] = None
+    if debug["dash_level"] is None:
+        debug["frame_level"] = camera.scene_level(frame)
+        if debug["frame_level"] is None and result is not None and _tracker.kerb_level:
+            debug["frame_level"] = min(245.0, config.KERB_TO_DASH * _tracker.kerb_level)
 
     if result is not None:
         offset, debug["bend"], debug["src_near"] = result
@@ -434,6 +439,7 @@ def get_lane_error(frame, lane_mode="outer"):
         # Keep turning the way the road was going; main.py stops if this lasts
         offset, debug["bend"], debug["src_near"] = _tracker.offset or 0.0, 0.0, "HOLD"
     offset -= BOT_CENTER_SHIFT_MM / 10.0
+    offset += config.AIM_RIGHT_CM.get(lane_mode, 0.0)
     debug["metrics"]["cte_cm"] = offset
     return offset * PX_PER_CM, debug
 

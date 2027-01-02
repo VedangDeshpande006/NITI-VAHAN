@@ -20,10 +20,10 @@ The car cannot change lanes by itself.
 
 ## If it stops working
 
-- Camera moved or tilted: the program prints `WARNING: the camera was tilted`. Put the camera back, or
-  re-measure `HORIZON_Y`, `CAMERA_HEIGHT_CM` and `CAMERA_YAW` in `lane_path.py`.
+- Camera tilt: measured from the dashes at every start, so small changes are corrected. If it still
+  prints `WARNING: check the camera mount`, fix the mount (height and sideways angle are not measured).
 - Drives too far to one side on straights: adjust `SERVO_CENTER_US` in `config.py` (-10 = more right).
-- Cuts the inside of bends: raise `TURN_LATER_CM` a little (not above 12). Runs wide: lower it.
+- Cuts the inside of bends: raise `TURN_LATER_RIGHT_CM` or `TURN_LATER_LEFT_CM` a little (not above 12). Runs wide: lower it.
 - Light: the brightness sets itself at the start and while driving. To look at it by hand, run
   `python3 tune_exposure.py inner`.
 

@@ -19,7 +19,8 @@ import numpy as np
 # Camera geometry, measured on the track on 1 Jan 2027. Re-measure if the camera is moved:
 # HORIZON_Y is where the two edges of a straight lane would meet in the image.
 FOCAL_PX = 475.0
-HORIZON_Y = 192.0               # depends on the camera tilt: re-measure if the camera moves
+HORIZON_Y = 192.0               # depends on the camera tilt: only a default, measured at every start
+DASH_PITCH_CM = 5.9            # distance from one dash to the next, used to measure the tilt
 CAMERA_HEIGHT_CM = 16.0        # effective height that makes the lane measure 20 cm
 LENS_TO_REAR_AXLE_CM = 12.2   # fitted: the car keeps to the lane centre in bends with this value
 CENTER_X = 320.0
@@ -47,6 +48,32 @@ def to_ground(u, v):
     x = (np.asarray(u, float) - CENTER_X) * depth / FOCAL_PX
     y = (depth - CAMERA_HEIGHT_CM * math.sin(PITCH)) / math.cos(PITCH) + LENS_TO_REAR_AXLE_CM
     return x, y
+
+
+# The camera mount moves a little between runs. The dashes are painted DASH_PITCH_CM apart, so the
+# right horizon is the one that makes them come out at that distance.
+def measure_horizon(chain):
+    """Horizon row that fits the dash spacing, or None if too few dashes are visible."""
+    if len(chain) < 6:
+        return None
+    u, v = (np.array([d[k] for d in chain[:9]]) for k in (0, 1))
+    best = None
+    for horizon in np.arange(160.0, 225.0, 0.5):
+        pitch = math.atan((240.0 - horizon) / FOCAL_PX)
+        depth = CAMERA_HEIGHT_CM * FOCAL_PX / (math.cos(pitch) * (v - horizon))
+        x, y = (u - CENTER_X) * depth / FOCAL_PX, depth / math.cos(pitch)
+        miss = abs(float(np.median(np.hypot(np.diff(x), np.diff(y)))) - DASH_PITCH_CM)
+        if best is None or miss < best[0]:
+            best = (miss, float(horizon))
+    return best[1] if best[0] < 0.2 else None
+
+
+def set_horizon(horizon):
+    """Use a newly measured camera tilt for everything in this file."""
+    global HORIZON_Y, PITCH, _GROUND_X, _GROUND_Y
+    HORIZON_Y = float(horizon)
+    PITCH = math.atan((240.0 - HORIZON_Y) / FOCAL_PX)
+    _GROUND_X, _GROUND_Y = (a.astype(np.float32) for a in to_ground(_cols[::2, ::2], _rows[::2, ::2]))
 
 
 # STEP 2 - COLOURS
@@ -277,16 +304,20 @@ def yellow_curves(frame, lane_mode, dark=0.0):
     return curves
 
 
-def _sample(mask, ground_points):
-    """Fraction of ground points whose image pixel is set in the mask."""
+def _half_pixels(ground_points, shape):
+    """(rows, columns) of ground points in the half-resolution picture, only those inside it."""
     depth = ((ground_points[:, 1] - LENS_TO_REAR_AXLE_CM) * math.cos(PITCH) + CAMERA_HEIGHT_CM * math.sin(PITCH))
     depth = np.maximum(depth, 1.0)
     u = (ground_points[:, 0] * FOCAL_PX / depth + CENTER_X) / 2.0       # half-resolution mask
     v = (HORIZON_Y + CAMERA_HEIGHT_CM * FOCAL_PX / (math.cos(PITCH) * depth) - TOP_Y) / 2.0
-    ok = (u >= 0) & (u < mask.shape[1]) & (v >= 0) & (v < mask.shape[0])
-    if ok.sum() < 2:
-        return 0.0
-    return float(np.mean(mask[v[ok].astype(int), u[ok].astype(int)] > 0))
+    ok = (u >= 0) & (u < shape[1]) & (v >= 0) & (v < shape[0])
+    return v[ok].astype(int), u[ok].astype(int)
+
+
+def _sample(mask, ground_points):
+    """Fraction of ground points whose image pixel is set in the mask."""
+    rows, cols = _half_pixels(ground_points, mask.shape)
+    return float(np.mean(mask[rows, cols] > 0)) if len(rows) >= 2 else 0.0
 
 
 # STEP 5 - FROM THE DASHES TO THE LANE CENTRE
@@ -335,8 +366,9 @@ class LaneTracker:
     """
     Lane-centre offset from the white dashes or the yellow kerb.
 
-    It stays on the line it is following and never averages the two. A new position must be close
-    to the last one, whichever line it comes from, so ruler ticks or the far kerb cannot take over.
+    While both lines are visible and agree, it aims for the middle of the black road between their
+    inner edges. With one line it keeps half a lane away from that line. A new position must be
+    close to the last one, so ruler ticks or the far kerb cannot take over.
     """
 
     MAX_JUMP_CM = 7.0        # the centre cannot move further than this between frames
@@ -345,6 +377,8 @@ class LaneTracker:
     REACQUIRE_FRAMES = 8     # after this many rejected frames, accept a new position
     SWITCH_FRAMES = 4        # dashes must agree this long before we go back from the kerb to them
     BLEND_FRAMES = 6         # move over slowly for this many frames after changing line
+    MAX_DISAGREE_CM = 3.0    # with a bigger difference one line is wrong: trust the one we follow
+    BLACK_MIDDLE_CM = 0.17   # the yellow line is wider, so the middle is this much nearer the dashes
     MAX_YELLOW_HEADING = math.radians(80)   # steeper means it is the far kerb, seen sideways
 
     def __init__(self, lane_mode):
@@ -353,10 +387,12 @@ class LaneTracker:
         self.source = None       # line we follow now: "W" dashes or "Y" kerb
         self.agreeing = 0        # frames in a row that the dashes agreed while on the kerb
         self.blend = 0
+        self.both = False        # both lines were used in the last frame
         self.rejected = 0
         self.chain = []
         self.dark = 0.0
         self.dash_level = 0.0    # brightness of the dashes in the last frames
+        self.kerb_level = None   # brightness of the yellow line in this frame
         self.last_white = None   # dash curve of the last frame, in cm
 
     def update(self, frame, lookahead_cm, preview_cm):
@@ -380,11 +416,18 @@ class LaneTracker:
         if white_ok:
             self._remember_dashes(frame, curve)
         self.agreeing = self.agreeing + 1 if white_ok else 0
-        if white_ok and (searching or self.source == "W" or self.agreeing >= self.SWITCH_FRAMES):
-            return self._accept(white)
-
-        kerbs = self._candidates("Y", yellow_curves(frame, self.lane_mode, self.dark), -side,
+        curves = yellow_curves(frame, self.lane_mode, self.dark)
+        self.kerb_level = self._kerb_brightness(frame, curves)
+        kerbs = self._candidates("Y", curves, -side,
                                  self.MAX_YELLOW_HEADING, lookahead_cm, preview_cm)
+        follow_white = white_ok and (searching or self.source == "W" or self.agreeing >= self.SWITCH_FRAMES)
+        if white_ok and kerbs:
+            kerb = min(kerbs, key=lambda o: abs(o[1] - white[1]))
+            if abs(kerb[1] - white[1]) <= self.MAX_DISAGREE_CM:
+                middle = 0.5 * (white[1] + kerb[1]) - side * self.BLACK_MIDDLE_CM
+                return self._accept(("W" if follow_white else "Y", middle, 0.5 * (white[2] + kerb[2])), True)
+        if follow_white:
+            return self._accept(white)
         if kerbs:
             kerb = min(kerbs, key=lambda o: abs(o[1] - (0.0 if searching else self.offset)))
             if searching or self._is_near(kerb[1], self.MAX_JUMP_CM):
@@ -393,6 +436,14 @@ class LaneTracker:
             return self._accept(white)
         self.rejected += 1
         return None
+
+    @staticmethod
+    def _kerb_brightness(frame, curves):
+        if not curves:
+            return None
+        small = frame[TOP_Y:BOTTOM_Y:2, ::2]
+        rows, cols = _half_pixels(curves[0], small.shape)
+        return float(np.median(small[rows, cols].max(axis=1))) if len(rows) >= 3 else None
 
     def _remember_dashes(self, frame, curve):
         level = float(np.median([frame[int(d[1]), int(d[0])].max() for d in self.chain[:6]]))
@@ -423,13 +474,13 @@ class LaneTracker:
     def _is_near(self, offset, limit):
         return abs(offset - self.offset) <= limit + 3.0 * min(self.rejected, self.REACQUIRE_FRAMES)
 
-    def _accept(self, option):
+    def _accept(self, option, both=False):
         name, offset, bend = option
         if self.offset is not None and self.rejected < self.REACQUIRE_FRAMES:
-            if name != self.source:
+            if both != self.both or (name != self.source and not both):
                 self.blend = self.BLEND_FRAMES
             weight = 0.35 if self.blend > 0 else 0.7
             offset = weight * offset + (1.0 - weight) * self.offset
         self.blend = max(0, self.blend - 1)
-        self.offset, self.source, self.rejected = offset, name, 0
+        self.offset, self.source, self.rejected, self.both = offset, name, 0, both
         return offset, bend, name

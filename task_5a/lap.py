@@ -25,7 +25,8 @@ def _similarity(start, now):
 
 class LapStop:
     MIN_MATCH = 0.45         # measured: 0.54 to 0.93 at the start place
-    FALL = 0.05              # the match must fall this much below its best value
+    FALL = 0.08              # the match must fall this much below its best value (0.05 stopped too early)
+    SLOW_MATCH = 0.40        # the start comes into view: drive slowly from here, to stop on the spot
     SEARCH_FROM, SEARCH_TO = 0.80, 1.20      # part of a lap; the distance is only an estimate
 
     def __init__(self, lane_mode, frame):
@@ -34,6 +35,7 @@ class LapStop:
         self.distance = 0.0
         self.best = 0.0
         self.recent = []
+        self.near_start = False  # main.py drives at FINISH_SPEED while this is True
 
     def update(self, frame, speed, dt):
         """Call once per frame. Returns the reason to stop, or None to keep driving."""
@@ -47,6 +49,7 @@ class LapStop:
         self.recent = (self.recent + [_similarity(self.start, _signature(frame))])[-3:]
         match = sum(self.recent) / len(self.recent)
         self.best = max(self.best, match)
+        self.near_start = self.best >= self.SLOW_MATCH
         if self.best >= self.MIN_MATCH and match < self.best - self.FALL:
             return f"LAP COMPLETE: back at the start (match {self.best:.2f}, about {self.distance:.0f} cm)."
         if self.distance > self.SEARCH_TO * self.lap_cm:

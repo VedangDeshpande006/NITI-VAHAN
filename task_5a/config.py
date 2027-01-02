@@ -28,36 +28,43 @@ FRAME_HEIGHT = 480
 
 # --- Automatic Brightness ---
 # Measured: exposure 40 / 80 / 130 / 200 gave dash brightness 87 / 156 / 205 / 246 (255 = clipped).
-DASH_LEVEL_LOW = 150         # dashes darker than this: expose longer
-DASH_LEVEL_HIGH = 210        # dashes brighter than this: expose shorter
+DASH_LEVEL_LOW = 180         # dashes darker than this: expose longer
+DASH_LEVEL_HIGH = 235        # dashes brighter than this: expose shorter
 EXPOSURE_MIN = 20            # units of 100 us
-EXPOSURE_MAX = 200           # 20 ms; longer smears the dashes while driving
-GAIN_MAX = 40                # extra amplification, only used when EXPOSURE_MAX is not enough
+EXPOSURE_MAX = 180           # 18 ms; longer smears the dashes while driving
+KERB_TO_DASH = 1.5           # the dashes look this much brighter than the yellow line (median of 5 laps)
+GAIN_MAX = 60                # extra amplification, only used when EXPOSURE_MAX is not enough
 
 # --- Driving & PD Tuning ---
 # Speeds are motor PWM duty: 0.0 = stop, 1.0 = full battery voltage.
-BASE_SPEED = 0.50           # straights
-TURN_SPEED = 0.40           # tight bends
+BASE_SPEED = 0.55           # straights
+TURN_SPEED = 0.43           # tight bends
 LOST_SPEED = 0.20           # no lane lines in this frame
 SPEED_STEP_UP = 0.04        # max speed increase per frame; slowing down is immediate
+AIM_RIGHT_CM = {"outer": 1.0}  # aim this far right of the lane middle (filmed lap: 1 cm too near yellow)
 LOOKAHEAD_CM = 40.0         # steering target distance ahead of the rear axle
-TURN_LATER_CM = 10.0        # act on a target this much later; more = turns start later (14+ swings)
+TURN_LATER_RIGHT_CM = 6.0   # act on a target to the right this much later; more = right turns start later
+TURN_LATER_LEFT_CM = 10.0   # same for targets to the left (the tight bend N7-N8); too small cuts onto yellow
 CM_PER_S = 57.0             # real speed = (speed setting + SPEED_OFFSET) * CM_PER_S, fitted to
 SPEED_OFFSET = 0.13         #   the lap times at 0.35 and 0.50
 # PD steering:  steering = KP * error + KD * (change of error)
 #   error > 0 means the lane centre is to our right, so we steer right (+).
 #   steering is a fraction of full lock: -1.0 = full left, 0 = straight, +1.0 = full right.
-# Why KP = 0.0019 (pure pursuit geometry):
+# Where KP comes from (pure pursuit geometry):
 #   A target x cm to the side at L = 40 cm needs a turning radius of L*L / (2*x).
 #   Fitted to the logs: full right steering gives a radius of about 28 cm.
 #   steering = 28 / radius = 28 * 2*x / (40*40) = 0.035 * x
 #   The error is in pixels at 18.4 px per cm  ->  0.035 / 18.4 = 0.0019 per pixel.
-KP = 0.0019
-KD = 0.0057                 # per nominal 20 fps frame, dt-corrected & filtered in controller.py
-STEER_LEFT_GAIN = 0.80      # left turns need less steering; higher = closer to the kerb at N7-N9
+#   On the track 0.0019 ran towards the yellow line in right bends (target 17-20 cm to the side instead
+#   of 16) and 0.0022 towards the dashes (15 cm), so we use the value in between.
+#   Fine-tuned on two laps filmed from above (2 Jan), by measuring the tyres in every frame.
+KP = 0.00197
+KD = 0.0063                 # per nominal 20 fps frame, dt-corrected & filtered in controller.py
+STEER_LEFT_GAIN = 0.84      # filmed from above: full left turns in 22 cm, full right in 31 cm; 0.88 cut onto yellow at N7-N8
 STEER_RATE = 8.0            # max steering change per second (full left to full right in 0.25 s)
 
 # --- Stop After One Lap ---
+FINISH_SPEED = 0.25         # top speed once the start is in view; faster rolls past it (0.50: 22 cm, 0.35: 15 cm)
 LAP_CM = {"outer": 755.0}   # lap length along the lane centre; a lane not listed here keeps driving
 
 # --- Lost-Lane Safety Stop ---

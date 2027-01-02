@@ -14,12 +14,12 @@ import lane_path
 
 # Hardware anti-glare exposure settings for USB webcam on glossy vinyl arena.
 # Only the starting value: calibrate_brightness() and BrightnessControl adapt it to the room light.
-V4L2_EXPOSURE_ABS = 130
+V4L2_EXPOSURE_ABS = 150
 LAST_V4L2_STATUS = "default"
 
 
 # The camera's own auto exposure looks at the whole picture (walls, windows), so we switch it off and
-# set the exposure ourselves from the brightness of the dashes. Units are 100 us, so 130 = 13 ms. Longer = brighter but more motion blur.
+# set the exposure ourselves from the brightness of the dashes. Units are 100 us, so 150 = 15 ms. Longer = brighter but more motion blur.
 def configure_v4l2_antiglare(camera_index=0, exposure=None, gain=0):
     """
     Lock USB webcam exposure & disable backlight blowout via v4l2-ctl so window daylight
@@ -109,7 +109,7 @@ class LatestFrameReader:
 # AUTOMATIC BRIGHTNESS, part 1: before driving, try a few exposures and keep the best one.
 # AUTOMATIC BRIGHTNESS, part 2: while driving, correct it in small steps. Nothing changes while the
 # dashes are inside the target band, so the picture does not flicker.
-TRIAL_SETTINGS = ((130, 0), (60, 0), (30, 0), (200, 0), (200, 30))     # (exposure, gain)
+TRIAL_SETTINGS = ((150, 0), (80, 0), (35, 0), (180, 20), (180, 50))     # (exposure, gain)
 
 
 def scene_level(frame):
@@ -175,7 +175,7 @@ def calibrate_brightness(cap, lane_mode):
         miss = 200.0 if level is None else abs(level - target)
         if best is None or miss < best[0]:
             best = (miss, exposure, gain, level)
-        if miss < 30.0:
+        if miss < 25.0:
             break
     if best is None:
         _apply(cap, V4L2_EXPOSURE_ABS, 0)
@@ -193,6 +193,21 @@ def calibrate_brightness(cap, lane_mode):
             break
         exposure, gain = new
     return exposure, gain, level
+
+
+def calibrate_tilt(cap, lane_mode, frames=12):
+    """Measure the camera tilt from the dash spacing and use it. Returns the horizon row or None."""
+    tracker, rows = lane_path.LaneTracker(lane_mode), []
+    for _ in range(frames):
+        frame = read_frame(cap)
+        if frame is not None and tracker.update(frame, config.LOOKAHEAD_CM, 55.0) is not None:
+            row = lane_path.measure_horizon(tracker.chain)
+            if row is not None:
+                rows.append(row)
+    if len(rows) < frames // 2:
+        return None
+    lane_path.set_horizon(np.median(rows))
+    return lane_path.HORIZON_Y
 
 
 def check_tilt(cap, lane_mode, frames=5):
@@ -232,7 +247,7 @@ class BrightnessControl:
             if level is None:
                 continue                     # nothing reliable to measure: keep the setting
             far_off = level < 0.7 * config.DASH_LEVEL_LOW or level > 245.0
-            new = next_setting(level, self.exposure, self.gain, 0.25 if far_off else 0.12)
+            new = next_setting(level, self.exposure, self.gain, 0.25 if far_off else 0.15)
             if new != (self.exposure, self.gain):
                 status = configure_v4l2_antiglare(config.CAMERA_INDEX, *new)
                 if status.startswith("v4l2_ok"):

@@ -441,11 +441,18 @@ def main():
         message = f"Brightness: exposure {setting[0]}, gain {setting[1]}, dashes at {_fmt_num(setting[2], '.0f')} of 255"
         logger.note(message)
         print(message)
+        horizon = camera.calibrate_tilt(cap, lane_mode)
+        if horizon is None:
+            message = "Camera tilt: could not be measured, using the default"
+        else:
+            message = f"Camera tilt: measured, horizon at row {horizon:.1f}"
+        print(message)
+        logger.note(message)
         width, tilt_ok = camera.check_tilt(cap, lane_mode)
         if width is not None:
             message = f"Camera angle: lane measures {width:.1f} cm (should be 20)"
             if not tilt_ok:
-                message += " - WARNING: the camera was tilted, re-measure HORIZON_Y in lane_path.py"
+                message += " - WARNING: check the camera mount"
             logger.note(message)
             print(message)
         brightness = camera.BrightnessControl(setting[0], setting[1])
@@ -480,6 +487,8 @@ def main():
 
             cte, dbg = vision.get_lane_error(frame, lane_mode=lane_mode)
             steering, speed = controller.get_control(cte, dbg["bend"], dbg["src_near"] == "HOLD")
+            if lap_stop is not None and lap_stop.near_start:
+                speed = min(speed, config.FINISH_SPEED)
 
             if calibrate_only:
                 speed = 0.0
@@ -501,6 +510,8 @@ def main():
                     lap_stop = lap.LapStop(lane_mode, frame)
                 finished = lap_stop.update(frame, speed, now - last_time)
                 if finished:
+                    hardware.brake()             # stop on the spot instead of rolling on
+                    time.sleep(0.4)
                     hardware.set_speed(0.0)
                     logger.note(finished)
                     print(finished)

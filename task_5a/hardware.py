@@ -75,6 +75,15 @@ def set_speed(speed):
     _drive_motor(config.RIGHT_MOTOR_PIN_1, config.RIGHT_MOTOR_PIN_2, right_speed)
 
 
+def brake():
+    """Stop quickly: both inputs of a DRV8835 channel high short-circuits the motor (IN/IN mode)."""
+    for pin in MOTOR_PINS:
+        if config.DRIVER_MODE == "IN_IN":
+            pi.set_PWM_dutycycle(pin, 255)
+        else:
+            pi.set_PWM_dutycycle(pin, 0)
+
+
 # --- 4. Safe Stop ---
 # ALWAYS call this at the end (main.py does it in 'finally'). pigpio runs as a separate program,
 # so the motors would keep turning even after our Python script has ended.
