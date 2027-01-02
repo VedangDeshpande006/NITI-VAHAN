@@ -7,20 +7,25 @@
     python3 main.py inner --no-video     # white dashes on the LEFT of the car
 
 Stop with Ctrl+C. For a slow test add `--speed=0.3`; to only look, motors off, use `--calibrate`.
-The program does not stop by itself after a lap. It stops if the lane is lost for 15 frames.
+In the outer lane the car stops by itself after one lap, where it started. The inner lane keeps
+driving until Ctrl+C. Both stop if the lane is lost for 15 frames.
 
 ## Switching lanes
 
 1. Put the car in the outer lane at K19 and run `outer`.
-2. When the lap is complete, press Ctrl+C.
+2. The car stops by itself when the lap is complete.
 3. Put the car by hand in the inner lane at K17 and run `inner`.
 
 The car cannot change lanes by itself.
 
 ## If it stops working
 
-- Camera moved or tilted: re-measure `HORIZON_Y` and `CAMERA_HEIGHT_CM` in `lane_path.py`.
-- Light changed a lot: run `python3 tune_exposure.py inner` and set `V4L2_EXPOSURE_ABS` in `camera.py`.
+- Camera moved or tilted: the program prints `WARNING: the camera was tilted`. Put the camera back, or
+  re-measure `HORIZON_Y`, `CAMERA_HEIGHT_CM` and `CAMERA_YAW` in `lane_path.py`.
+- Drives too far to one side on straights: adjust `SERVO_CENTER_US` in `config.py` (-10 = more right).
+- Cuts the inside of bends: raise `TURN_LATER_CM` a little (not above 12). Runs wide: lower it.
+- Light: the brightness sets itself at the start and while driving. To look at it by hand, run
+  `python3 tune_exposure.py inner`.
 
 ## Order for rewriting it yourself
 

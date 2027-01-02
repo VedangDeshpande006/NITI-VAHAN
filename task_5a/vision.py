@@ -5,6 +5,7 @@ import math
 import cv2
 import numpy as np
 import config
+import camera
 import lane_path
 
 # --- Exact Physical Arena & Bot Dimensions (from measured track & vernier caliper photos) ---
@@ -423,6 +424,9 @@ def get_lane_error(frame, lane_mode="outer"):
     debug["metrics"] = dict(debug["metrics"])
     debug["curve_pts"] = [(int(d[0]), int(d[1])) for d in chain]
     debug["white_inliers"] = len(chain)
+    # Brightness of the dashes, only when they were really seen in this frame
+    debug["dash_level"] = _tracker.dash_level if result is not None and _tracker.agreeing > 0 else None
+    debug["frame_level"] = None if debug["dash_level"] is not None else camera.scene_level(frame)
 
     if result is not None:
         offset, debug["bend"], debug["src_near"] = result

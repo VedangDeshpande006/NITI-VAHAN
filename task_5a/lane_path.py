@@ -19,10 +19,11 @@ import numpy as np
 # Camera geometry, measured on the track on 1 Jan 2027. Re-measure if the camera is moved:
 # HORIZON_Y is where the two edges of a straight lane would meet in the image.
 FOCAL_PX = 475.0
-HORIZON_Y = 133.0
-CAMERA_HEIGHT_CM = 14.4        # effective height that makes the lane measure 20 cm
-LENS_TO_REAR_AXLE_CM = 10.0
+HORIZON_Y = 192.0               # depends on the camera tilt: re-measure if the camera moves
+CAMERA_HEIGHT_CM = 16.0        # effective height that makes the lane measure 20 cm
+LENS_TO_REAR_AXLE_CM = 12.2   # fitted: the car keeps to the lane centre in bends with this value
 CENTER_X = 320.0
+CAMERA_YAW = math.radians(2.8)  # the camera looks this far to the LEFT of the driving direction
 PITCH = math.atan((240.0 - HORIZON_Y) / FOCAL_PX)
 
 HALF_LANE_CM = 10.0
@@ -30,6 +31,8 @@ TOP_Y, BOTTOM_Y = 235, 472     # image rows searched for dashes
 LINK_MIN_CM, LINK_MAX_CM = 2.0, 12.0
 MAX_BEND_PER_LINK = math.radians(40)
 MIN_DASHES = 3
+BRIDGE_CM = 40.0                # longest gap to bridge when the dashes leave the picture and return
+MAX_START_CM = 60.0             # a chain that starts further away says nothing about the next metre
 # Road this much darker than the dashes has no reliable colour (auto white balance tints it)
 DARK_FRACTION = 0.20
 
@@ -54,16 +57,21 @@ def yellow_mask(bgr, dark=0.0):
     """Yellow = red and green both clearly above blue; pixels darker than `dark` never count."""
     b, g, red = cv2.split(bgr)
     low = cv2.min(g, red)
-    needed = cv2.addWeighted(low, 0.25, low, 0.0, 6.0)
+    needed = cv2.addWeighted(low, 0.15, low, 0.0, 5.0)        # low enough for the kerb in the dim corners
     mask = cv2.compare(cv2.subtract(low, b), needed, cv2.CMP_GT)
     mask[low < dark] = 0
     return cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
 
 def green_mask(bgr, dark=0.0):
-    """Green = green clearly above red; pixels darker than `dark` never count."""
-    _, g, red = cv2.split(bgr)
-    mask = cv2.compare(g, cv2.addWeighted(red, 1.35, red, 0.0, 6.0), cv2.CMP_GT)
+    """
+    Green = green clearly above red and above the average of red and blue. The second test keeps
+    the dark blue road out, which looks slightly green while the white balance is adapting.
+    """
+    b, g, red = cv2.split(bgr)
+    mask = cv2.compare(g, cv2.addWeighted(red, 1.15, red, 0.0, 3.0), cv2.CMP_GT)
+    average = cv2.addWeighted(b, 0.5, red, 0.5, 0.0)
+    mask &= cv2.compare(cv2.addWeighted(g, 0.94, g, 0.0, -1.5), average, cv2.CMP_GT)
     mask[g < dark] = 0
     return mask
 
@@ -122,12 +130,15 @@ def find_dashes(frame, dark=0.0, min_contrast=14.0):
 # last frame. That is how the dotted parking outlines are ignored.
 def link_dashes(dashes, previous=None):
     """Chain dashes near-to-far along the smoothest line; return the most plausible chain."""
-    if len(dashes) < MIN_DASHES:
+    if len(dashes) < 2:
         return []
     pts = np.array([(d[2], d[3]) for d in dashes])
+    columns = np.array([d[0] for d in dashes])
     order = np.argsort(np.hypot(pts[:, 0], pts[:, 1]))
     best, best_score = [], 0.0
     for start in order[:4]:
+        if np.hypot(*pts[start]) > MAX_START_CM:
+            break
         chain, heading = [int(start)], None
         while True:
             cur = pts[chain[-1]]
@@ -139,6 +150,12 @@ def link_dashes(dashes, previous=None):
             limit = math.radians(85) if heading is None else MAX_BEND_PER_LINK
             ok = (dist > LINK_MIN_CM) & (dist < LINK_MAX_CM) & (turn < limit)
             ok[chain] = False
+            if not ok.any() and 2 <= len(chain) <= 4 and columns[chain[-1]] < 130:
+                # In the tight left bend the line leaves the picture on the left and comes back
+                # there further on (in right bends the kerb takes over instead)
+                ok = (columns < 130) & (dist > LINK_MIN_CM) & (dist < BRIDGE_CM) & (turn < math.radians(60))
+                ok &= np.hypot(pts[:, 0], pts[:, 1]) > np.hypot(*cur)
+                ok[chain] = False
             if not ok.any():
                 break
             cost = np.where(ok, dist * (1.0 + turn), np.inf)
@@ -146,17 +163,21 @@ def link_dashes(dashes, previous=None):
             heading = float(ang[nxt])
             chain.append(nxt)
         score = float(len(chain))
+        enough = len(chain) >= MIN_DASHES
         if previous is not None and len(chain) >= 2:
             p = pts[chain]
             gap = np.min(np.hypot(p[:, None, 0] - previous[None, :, 0], p[:, None, 1] - previous[None, :, 1]), axis=1)
             score -= 0.5 * min(float(np.median(gap)), 12.0)
-        if len(chain) >= MIN_DASHES and score > best_score:
+            # In the middle of the tight left bend only two dashes are visible. They are enough if
+            # they lie on the line of the previous frame and lead out of the picture on the left.
+            enough = enough or (gap.max() < 4.0 and columns[chain[-1]] < 130)
+        if enough and score > best_score:
             best, best_score = chain, score
     return [dashes[i] for i in best]
 
 
 # STEP 6 - WHERE TO AIM (pure pursuit)
-# Pick the point of the lane centre that is 35 cm from the rear axle and return how far it is to
+# Pick the point of the lane centre that is LOOKAHEAD_CM from the rear axle and return how far it is to
 # the side. Shorter lookahead = reacts harder but swings. Longer = smoother but cuts bends.
 def target_offset(centre, lookahead_cm):
     """
@@ -285,27 +306,56 @@ def shift(line, distance_cm):
     return p + distance_cm * normal, np.unwrap(np.arctan2(t[:, 0], t[:, 1]))
 
 
+def lane_width_cm(frame, lane_mode, chain, dark=0.0):
+    """
+    Measured distance between the dashes and the kerb of this lane, or None if it cannot be seen.
+    It must be about 20 cm; anything else means the camera was tilted and HORIZON_Y is wrong.
+    """
+    if len(chain) < 4:
+        return None
+    dashes = np.array([(d[2], d[3]) for d in chain[:6]])
+    widths = []
+    for line in yellow_curves(frame, lane_mode, dark):
+        fine = np.vstack([np.linspace(a, b, 8) for a, b in zip(line[:-1], line[1:])])
+        for dash in dashes:
+            gap = np.hypot(fine[:, 0] - dash[0], fine[:, 1] - dash[1])
+            at = int(np.argmin(gap))
+            if 3 < at < len(fine) - 4:       # beside the line, not beyond its end
+                widths.append((float(gap[at]), dash[0] > fine[at, 0]))
+    dashes_on_right = lane_mode == "outer"
+    widths = [w for w, right in widths if right == dashes_on_right and w < 32.0]
+    return float(np.median(widths)) if len(widths) >= 2 else None
+
+
 # STEP 7 - PUT IT TOGETHER
-# For every frame: dashes -> chain -> lane centre -> target. If there are too few dashes, use the
-# yellow kerb. If the answer suddenly jumps, do not believe it (return None = HOLD).
+# For every frame: dashes -> chain -> lane centre -> target. If the dashes leave the picture, use the
+# yellow kerb until they have agreed with it for a few frames. If the answer suddenly jumps, do not
+# believe it (return None = HOLD).
 class LaneTracker:
     """
-    Lane-centre offset from the white dashes, or from a yellow line when too few dashes show.
+    Lane-centre offset from the white dashes or the yellow kerb.
 
-    The two are never averaged: in bends the yellow estimate lags and can pick the far kerb,
-    which would drag the result away from the correct dashes.
+    It stays on the line it is following and never averages the two. A new position must be close
+    to the last one, whichever line it comes from, so ruler ticks or the far kerb cannot take over.
     """
 
     MAX_JUMP_CM = 7.0        # the centre cannot move further than this between frames
+    SURE_JUMP_CM = 12.0      # allowed for a long dash chain, which is rarely wrong
+    SURE_DASHES = 5
     REACQUIRE_FRAMES = 8     # after this many rejected frames, accept a new position
-    SURE_DASHES = 5          # this many linked dashes are trusted even after a jump
+    SWITCH_FRAMES = 4        # dashes must agree this long before we go back from the kerb to them
+    BLEND_FRAMES = 6         # move over slowly for this many frames after changing line
     MAX_YELLOW_HEADING = math.radians(80)   # steeper means it is the far kerb, seen sideways
 
     def __init__(self, lane_mode):
         self.lane_mode = lane_mode
         self.offset = None
+        self.source = None       # line we follow now: "W" dashes or "Y" kerb
+        self.agreeing = 0        # frames in a row that the dashes agreed while on the kerb
+        self.blend = 0
         self.rejected = 0
         self.chain = []
+        self.dark = 0.0
         self.dash_level = 0.0    # brightness of the dashes in the last frames
         self.last_white = None   # dash curve of the last frame, in cm
 
@@ -315,37 +365,44 @@ class LaneTracker:
         self.dark = DARK_FRACTION * self.dash_level
         previous = self.last_white if self.rejected < 3 else None
         self.chain = link_dashes(find_dashes(frame, self.dark), previous)
-        options = []
+        white = None
         if self.chain:
-            white = np.array([(d[2], d[3]) for d in self.chain])
-            if self._verge_between(frame, white[0], self.dark):
+            curve = np.array([(d[2], d[3]) for d in self.chain])
+            if self._verge_between(frame, curve[0], self.dark):
                 self.chain = []          # ruler ticks or parking outline beyond the kerb
-        if self.chain:
-            options = self._candidates("W", [white], side, math.radians(100), lookahead_cm, preview_cm)
-            if options and (len(self.chain) >= self.SURE_DASHES or self._is_near(options[0][1])):
-                level = float(np.median([frame[int(d[1]), int(d[0])].max() for d in self.chain[:6]]))
-                self.dash_level = level if self.dash_level == 0 else 0.5 * (level + self.dash_level)
-                self.last_white = white
-                return self._accept(options[0])
-        options += self._candidates("Y", yellow_curves(frame, self.lane_mode, self.dark), -side,
-                                    self.MAX_YELLOW_HEADING, lookahead_cm, preview_cm)
-        if not options:
-            self.rejected += 1
-            return None
+            else:
+                found = self._candidates("W", [curve], side, math.radians(100), lookahead_cm, preview_cm)
+                white = found[0] if found else None
 
-        if self.offset is None or self.rejected >= self.REACQUIRE_FRAMES:
-            # No history: trust the dashes first, otherwise the line nearest to straight ahead
-            return self._accept(min(options, key=lambda o: (o[0] != "W", abs(o[1]))))
-        best = min(options, key=lambda o: abs(o[1] - self.offset))
-        if not self._is_near(best[1]):
-            self.rejected += 1
-            return None
-        return self._accept(best)
+        searching = self.offset is None or self.rejected >= self.REACQUIRE_FRAMES
+        white_ok = white is not None and (searching or self._is_near(
+            white[1], self.SURE_JUMP_CM if len(self.chain) >= self.SURE_DASHES else self.MAX_JUMP_CM))
+        if white_ok:
+            self._remember_dashes(frame, curve)
+        self.agreeing = self.agreeing + 1 if white_ok else 0
+        if white_ok and (searching or self.source == "W" or self.agreeing >= self.SWITCH_FRAMES):
+            return self._accept(white)
+
+        kerbs = self._candidates("Y", yellow_curves(frame, self.lane_mode, self.dark), -side,
+                                 self.MAX_YELLOW_HEADING, lookahead_cm, preview_cm)
+        if kerbs:
+            kerb = min(kerbs, key=lambda o: abs(o[1] - (0.0 if searching else self.offset)))
+            if searching or self._is_near(kerb[1], self.MAX_JUMP_CM):
+                return self._accept(kerb)
+        if white_ok:
+            return self._accept(white)
+        self.rejected += 1
+        return None
+
+    def _remember_dashes(self, frame, curve):
+        level = float(np.median([frame[int(d[1]), int(d[0])].max() for d in self.chain[:6]]))
+        self.dash_level = level if self.dash_level == 0 else 0.5 * (level + self.dash_level)
+        self.last_white = curve
 
     @staticmethod
     def _verge_between(frame, first, dark):
         """True if kerb or grass lies between the vehicle and the first dash."""
-        start = np.array([0.0, 27.0])                # nearest road the camera sees
+        start = np.array([0.0, float(to_ground(CENTER_X, BOTTOM_Y)[1])])     # nearest road in the picture
         t = np.linspace(0.0, 0.9, 24)[:, None]
         roi = np.ascontiguousarray(frame[TOP_Y:BOTTOM_Y:2, ::2])
         blocked = cv2.bitwise_or(yellow_mask(roi, dark), green_mask(roi, dark))
@@ -353,7 +410,9 @@ class LaneTracker:
 
     def _candidates(self, name, lines, side, max_heading, lookahead_cm, preview_cm):
         out = []
+        c, s = math.cos(CAMERA_YAW), math.sin(CAMERA_YAW)
         for line in lines:
+            line = np.column_stack((c * line[:, 0] - s * line[:, 1], s * line[:, 0] + c * line[:, 1]))
             centre, heading = shift(line, side * HALF_LANE_CM)
             dist = np.hypot(centre[:, 0], centre[:, 1])
             at = int(np.argmin(np.abs(dist - lookahead_cm)))
@@ -361,14 +420,16 @@ class LaneTracker:
                 out.append((name, target_offset(centre, lookahead_cm), bend_ahead(centre, heading, preview_cm)))
         return out
 
-    def _is_near(self, offset):
-        if self.offset is None:
-            return True
-        return abs(offset - self.offset) <= self.MAX_JUMP_CM + 1.5 * min(self.rejected, self.REACQUIRE_FRAMES)
+    def _is_near(self, offset, limit):
+        return abs(offset - self.offset) <= limit + 3.0 * min(self.rejected, self.REACQUIRE_FRAMES)
 
     def _accept(self, option):
         name, offset, bend = option
         if self.offset is not None and self.rejected < self.REACQUIRE_FRAMES:
-            offset = 0.7 * offset + 0.3 * self.offset
-        self.offset, self.rejected = offset, 0
+            if name != self.source:
+                self.blend = self.BLEND_FRAMES
+            weight = 0.35 if self.blend > 0 else 0.7
+            offset = weight * offset + (1.0 - weight) * self.offset
+        self.blend = max(0, self.blend - 1)
+        self.offset, self.source, self.rejected = offset, name, 0
         return offset, bend, name

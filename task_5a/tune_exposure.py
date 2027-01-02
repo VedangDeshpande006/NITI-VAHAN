@@ -3,7 +3,7 @@ tune_exposure.py - Find the V4L2 exposure where the lane lines actually segment.
 
 Sweeps exposure_time_absolute on the live camera and runs the real vision pipeline
 on each setting, then prints a table: mask pixels, glare, white dashes, and how many
-frames were solved from both lines (YW) or lost (HOLD).
+frames had no lane (HOLD). Diagnostic only: main.py sets the brightness by itself.
 Saves a frame | yellow mask | white mask JPG per exposure into exposure_sweep/.
 
 Runs headless over ssh. The motors are never touched.
@@ -36,7 +36,9 @@ def read_frames(cap, count):
 def analyse(frames, lane_mode):
     """Run the real vision pipeline over several frames at one exposure."""
     vision.reset_vision(lane_mode)
-    sources = [vision.get_lane_error(f, lane_mode=lane_mode)[1]["src_near"] for f in frames]
+    results = [vision.get_lane_error(f, lane_mode=lane_mode)[1] for f in frames]
+    sources = [r["src_near"] for r in results]
+    levels = [r["dash_level"] for r in results if r["dash_level"] is not None]
 
     white, yellow, road, green, y0, y1 = vision._build_masks(frames[-1])
     value = cv2.cvtColor(frames[-1][y0:y1], cv2.COLOR_BGR2HSV)[:, :, 2]
@@ -46,7 +48,7 @@ def analyse(frames, lane_mode):
         "road_px": int(np.count_nonzero(road)),
         "glare_pct": 100.0 * float(np.mean(value >= 250)),
         "dashes": len(vision._white_candidates(white, road, green, yellow, y0, y1)),
-        "both": sources.count("WY"),
+        "level": float(np.median(levels)) if levels else 0.0,
         "hold": sources.count("HOLD"),
         "total": len(sources),
         "masks": (white, yellow),
@@ -70,7 +72,7 @@ def main():
 
     print(f"Place the vehicle on the track, centred in the {lane_mode.upper()} lane, lines in view.\n")
     print(f"{'expo':>5s} | {'whitePx':>8s} {'yellowPx':>8s} {'roadPx':>8s} | "
-          f"{'glare%':>6s} | {'dashes':>6s} {'both':>5s} {'HOLD':>5s}")
+          f"{'glare%':>6s} | {'dashes':>6s} {'level':>5s} {'HOLD':>5s}")
     print("-" * 66)
 
     results = []
@@ -92,22 +94,23 @@ def main():
             save_sample(frames[-1], r["masks"], expo)
             results.append((expo, r))
             print(f"{expo:5d} | {r['white_px']:8d} {r['yellow_px']:8d} {r['road_px']:8d} | "
-                  f"{r['glare_pct']:6.2f} | {r['dashes']:6d} {r['both']:5d} {r['hold']:5d}")
+                  f"{r['glare_pct']:6.2f} | {r['dashes']:6d} {r['level']:5.0f} {r['hold']:5d}")
     finally:
         camera.configure_v4l2_antiglare(config.CAMERA_INDEX)  # restore the configured exposure
         camera.close_camera(cap)
 
-    # Both lines solved in most frames, low glare; ties -> lower exposure (less motion blur)
+    # Lane found in most frames, low glare, dash brightness closest to the middle of the band
+    target = 0.5 * (config.DASH_LEVEL_LOW + config.DASH_LEVEL_HIGH)
     good = [(e, r) for e, r in results
-            if r["both"] >= 0.8 * r["total"] and r["dashes"] >= 2 and r["glare_pct"] < MAX_GLARE_PCT]
+            if r["hold"] <= 0.2 * r["total"] and r["dashes"] >= 3 and r["glare_pct"] < MAX_GLARE_PCT]
     print(f"\nSample images: {OUT_DIR}")
     if good:
-        best = max(good, key=lambda er: (er[1]["both"], -er[0]))[0]
+        best = min(good, key=lambda er: abs(er[1]["level"] - target))[0]
         print(f"RECOMMENDED: V4L2_EXPOSURE_ABS = {best}")
         print(f"First open exp_{best:04d}.jpg: only trust this if it really shows the lane lines.")
         print(f"Set it in camera.py, then verify with: python3 main.py {lane_mode} --calibrate")
     else:
-        print("No exposure saw both lines reliably with low glare. Check the sample images:")
+        print("No exposure found the lane reliably with low glare. Check the sample images:")
         print(" - Lines not in the picture: reposition the vehicle and rerun.")
         print(" - Dashes visible but missing from the white mask: in config.py raise")
         print("   the S limit, e.g. WHITE_UPPER = (180, 110, 255).")

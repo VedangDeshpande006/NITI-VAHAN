@@ -10,6 +10,7 @@
 import base64
 from datetime import datetime
 import os
+import signal
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ import camera
 import vision
 import controller
 import hardware
+import lap
 
 
 # WHICH LANE?
@@ -113,7 +115,7 @@ class RunLogger:
             f"{'Y_L':>5s} {'W_M':>5s} {'Y_R':>5s} | {'YF_L':>5s} {'WF_M':>5s} {'YF_R':>5s} | "
             f"{'laneW':>5s} {'px/cm':>5s} {'camN':>5s} {'camF':>5s} | "
             f"{'Y_bot_cm':>8s} {'W_bot_cm':>8s} | {'cteN':>6s} {'cteF':>6s} {'CTE':>6s} {'cte_cm':>6s} | "
-            f"{'steer':>6s} {'spd':>4s} | {'y_px':>5s} {'w_px':>5s} {'wIn':>3s}\n"
+            f"{'steer':>6s} {'spd':>4s} | {'y_px':>5s} {'w_px':>5s} {'wIn':>3s} | {'dash':>4s} {'expo':>4s} {'gain':>4s}\n"
             f"----------------------------------------------------------------------------------------------------\n"
         )
         self._write_both(hdr)
@@ -159,7 +161,7 @@ class RunLogger:
             f"{_fmt_num(m['white_from_bot_cm'], '+8.2f', '     ---')} | "
             f"{dbg['cte_near']:+6.1f} {dbg['cte_far']:+6.1f} {cte:+6.1f} {m['cte_cm']:+6.2f} | "
             f"{steering:+6.3f} {speed:4.2f} | "
-            f"{dbg.get('yellow_mask_px', 0):5d} {dbg.get('white_mask_px', 0):5d} {dbg.get('white_inliers', 0):3d}\n"
+            f"{dbg.get('yellow_mask_px', 0):5d} {dbg.get('white_mask_px', 0):5d} {dbg.get('white_inliers', 0):3d} | {_fmt_num(dbg.get('dash_level'), '4.0f', ' ---')} {dbg.get('exposure', 0):4d} {dbg.get('gain', 0):4d}\n"
         )
         self._write_both(row)
 
@@ -386,7 +388,14 @@ class TerminalVideoPlayer:
 # THE MAIN LOOP, repeated about 30 times per second:
 #   camera -> vision (how far off?) -> controller (steering, speed) -> hardware (servo, motors)
 # 'try ... finally' makes sure the motors stop on Ctrl+C or any error.
+def _stop_signal(signum, frame):
+    """Closed terminal or lost SSH: stop like Ctrl+C, otherwise the motors would keep running."""
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGHUP, _stop_signal)
+    signal.signal(signal.SIGTERM, _stop_signal)
     args = sys.argv[1:]
     show_video = "--no-video" not in args
     calibrate_only = "--calibrate" in args
@@ -399,6 +408,7 @@ def main():
     player = None
     logger = None
     stop_reason = None
+    brightness = None
 
     try:
         # 1. Choose outer (Lap 1, K19) or inner (Lap 2, K17)
@@ -418,9 +428,29 @@ def main():
         cap = camera.open_camera()
         v4l2_status = getattr(camera, "LAST_V4L2_STATUS", "default")
         logger.write_header(v4l2_status)
-        print(f"Camera ready ({v4l2_status}). Logging to {logger.latest_path}")
+        print(f"Camera ready. Calibrating brightness, keep the car still. Logging to {logger.latest_path}")
 
-        for _ in range(45):  # ~1.5 s: auto white balance needs this long to settle
+        setting = camera.calibrate_brightness(cap, lane_mode)
+        if setting is None:
+            stop_reason = f"The {lane_mode} lane is not visible at any brightness, so the car did not start."
+            logger.note(stop_reason)
+            if not calibrate_only:
+                return
+            setting = (camera.V4L2_EXPOSURE_ABS, 0, None)
+            stop_reason = None
+        message = f"Brightness: exposure {setting[0]}, gain {setting[1]}, dashes at {_fmt_num(setting[2], '.0f')} of 255"
+        logger.note(message)
+        print(message)
+        width, tilt_ok = camera.check_tilt(cap, lane_mode)
+        if width is not None:
+            message = f"Camera angle: lane measures {width:.1f} cm (should be 20)"
+            if not tilt_ok:
+                message += " - WARNING: the camera was tilted, re-measure HORIZON_Y in lane_path.py"
+            logger.note(message)
+            print(message)
+        brightness = camera.BrightnessControl(setting[0], setting[1])
+
+        for _ in range(20):  # let auto white balance settle and the tracker lock on
             frame = camera.read_frame(cap)
             if frame is not None:
                 vision.get_lane_error(frame, lane_mode=lane_mode)
@@ -429,14 +459,20 @@ def main():
         missed_frames = 0
         lost_frames = 0
 
+        lap_stop = None
+        last_time = time.monotonic()
+
         # 5. Real-time autonomous driving & per-frame logging loop
         while True:
             frame = camera.read_frame(cap)
 
             if frame is None:
                 missed_frames += 1
-                if missed_frames >= 10:
+                if missed_frames >= config.MISSED_FRAMES_BRAKE:
                     hardware.set_speed(0.0)
+                if missed_frames >= 10:
+                    stop_reason = "CAMERA LOST: no pictures, motors stopped."
+                    logger.note(stop_reason)
                     break
                 continue
 
@@ -453,8 +489,23 @@ def main():
                 hardware.set_steering(steering)
                 hardware.set_speed(speed)
 
+            brightness.update(dbg["dash_level"] if dbg["dash_level"] is not None else dbg["frame_level"])
+            dbg["exposure"], dbg["gain"] = brightness.exposure, brightness.gain
             logger.log_frame(cte, steering, speed, dbg)
             player.update(frame, cte, steering, speed, lane_mode, dbg)
+
+            # One lap done? The first frame, before the car moves, is the picture of the start place
+            now = time.monotonic()
+            if not calibrate_only:
+                if lap_stop is None:
+                    lap_stop = lap.LapStop(lane_mode, frame)
+                finished = lap_stop.update(frame, speed, now - last_time)
+                if finished:
+                    hardware.set_speed(0.0)
+                    logger.note(finished)
+                    print(finished)
+                    break
+            last_time = now
 
             # Lost-lane safety stop: in HOLD the steering comes from a stale centre estimate
             lost_frames = lost_frames + 1 if dbg["src_near"] == "HOLD" else 0
@@ -467,6 +518,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # Motors first: everything else can wait, and a second Ctrl+C must not skip this
+        hardware.set_speed(0.0)
+        if brightness is not None:
+            brightness.stop()
         if player is not None:
             player.stop()
         if logger is not None:

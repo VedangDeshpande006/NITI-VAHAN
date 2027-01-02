@@ -26,7 +26,7 @@ for pin in MOTOR_PINS:
 
 
 # --- 2. Servo Control  ---
-# A servo is controlled by pulse length: 1560 us = wheels straight, 1105 and 2015 us = full lock.
+# A servo is controlled by pulse length: 1538 us = wheels straight, 1105 and 2015 us = full lock.
 # We map -1..+1 onto that range. The two halves are scaled separately, because the straight
 # position does not have to be exactly in the middle.
 def set_steering(value):
